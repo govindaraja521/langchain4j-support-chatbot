@@ -1,4 +1,4 @@
-# NexaChat AI — Support Chatbot with Guardrails
+# Aurum AI — Support Chatbot with Guardrails
 
 > **LangChain4j 0.36 · Spring Boot 3.3 · OpenAI GPT-4o-mini · RAG Pipeline**
 
@@ -56,7 +56,7 @@ flowchart TB
         U1([Open Browser\nlocalhost:8083])
     end
 
-    subgraph UI["🖥️ NexaChat AI — Browser UI"]
+    subgraph UI["🖥️ Aurum AI — Browser UI"]
         T1([Chat Tab])
         T2([Ingest Document Tab])
     end
@@ -192,7 +192,7 @@ This is exactly what happens from the moment you type a message to when you see 
 ```mermaid
 sequenceDiagram
     actor User
-    participant UI as 🖥️ NexaChat UI
+    participant UI as 🖥️ Aurum AI UI
     participant CC as ChatController
     participant CS as ChatService
     participant IG as 🛡️ InputGuardrail
@@ -548,7 +548,7 @@ src/
     └── resources/
         ├── application.properties                ← Port, OpenAI keys, chatbot tuning, store path
         ├── static/
-        │   └── index.html                        ← NexaChat AI — Chat tab + Ingest tab (PDF/URL/Text)
+        │   └── index.html                        ← Aurum AI — Chat tab + Ingest tab (PDF/URL/Text)
         └── documents/                            ← Optional static article files
 
 data/
@@ -655,7 +655,7 @@ curl http://localhost:8083/api/health
 ┌─────────────────────┬──────────────────────────────────────────────────────┐
 │   SIDEBAR           │  [ Chat ]  [ Ingest Document 3 ]          [ + ]       │
 │                     ├──────────────────────────────────────────────────────┤
-│  🔮 NexaChat AI     │                                                        │
+│  🔮 Aurum AI     │                                                        │
 │  sess-abc123  🔄    │   ╔══════════════════════════════════════════╗         │
 │  ● Connected        │   ║   📄 Drop your PDF here or click browse  ║         │
 │                     │   ║                                          ║         │
