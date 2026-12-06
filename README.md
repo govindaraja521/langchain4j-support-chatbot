@@ -298,64 +298,66 @@ This diagram shows exactly why the bot only answers from your documents.
 
 ```mermaid
 flowchart TD
-    subgraph QUERY["❓ At Query Time"]
-        Q([User question\n"What is the rent amount?"])
-        QE[OpenAI Embedding Model\nConverts question → vector]
+    subgraph QUERY["❓ Step 1 — Embed the Question"]
+        Q([User asks a question])
+        QE[OpenAI Embedding Model\nConverts question into a vector]
         Q --> QE
     end
 
-    subgraph SEARCH["🔍 Vector Similarity Search"]
-        SS[EmbeddingStoreContentRetriever\nCosine similarity search\ntop-5 results · min score 0.6]
+    subgraph SEARCH["🔍 Step 2 — Search Vector Store"]
+        SS[EmbeddingStoreContentRetriever\nCosine similarity search\ntop-5 chunks · min score 0.6]
         QE --> SS
     end
 
-    subgraph STORE["💾 Your Documents in Vector Store"]
-        D1[Chunk 1 — Rent Receipt\n'Monthly rent: $1,200...']
-        D2[Chunk 2 — Rent Receipt\n'Payment date: Jan 1 2024...']
-        D3[Chunk 3 — Lease Agreement\n'Tenant: John Doe...']
-        D4[Chunk 4 — Other doc\n'...unrelated content...']
+    subgraph STORE["💾 Your Ingested Documents"]
+        D1[Chunk A · score 0.92 ✅\nHighly relevant]
+        D2[Chunk B · score 0.87 ✅\nHighly relevant]
+        D3[Chunk C · score 0.71 ✅\nRelevant]
+        D4[Chunk D · score 0.21 ❌\nBelow threshold — excluded]
     end
 
-    SS -->|score 0.92 ✅| D1
-    SS -->|score 0.87 ✅| D2
-    SS -->|score 0.71 ✅| D3
-    SS -->|score 0.21 ❌ below threshold| D4
+    SS --> D1
+    SS --> D2
+    SS --> D3
+    SS --> D4
 
-    subgraph LLM_PROMPT["🧠 LLM Prompt Assembly"]
-        PR["SystemPrompt: Answer from documents only
-        ──────────────────────────
-        Session Memory: last 20 messages
-        ──────────────────────────
-        Retrieved chunks:
-          [Chunk 1] Monthly rent: $1,200...
-          [Chunk 2] Payment date: Jan 1 2024...
-          [Chunk 3] Tenant: John Doe...
-        ──────────────────────────
-        User: What is the rent amount?"]
+    subgraph PROMPT["🧠 Step 3 — Build LLM Prompt"]
+        PR[System instruction + Session memory\n+ Retrieved chunks A, B, C\n+ User question\nSent to OpenAI gpt-4o-mini]
     end
 
-    D1 --> PR
-    D2 --> PR
-    D3 --> PR
+    D1 --> PROMPT
+    D2 --> PROMPT
+    D3 --> PROMPT
 
-    subgraph ANSWER["✅ Grounded Answer"]
-        AN([The monthly rent is $1,200.\nSource: Rent Receipt — Jan 2024])
+    subgraph RESULT["✅ Step 4 — Grounded Answer"]
+        AN([Answer with source citation\nOnly from chunks A, B, C])
     end
 
-    PR -->|OpenAI gpt-4o-mini| AN
+    PROMPT --> AN
 
-    subgraph NO_MATCH["❌ When Nothing Matches"]
-        NM([No chunks score ≥ 0.6])
-        NM --> HO([LLM says:\n'I'm not sure – let me connect\nyou with a human agent'\n→ handoffRequired: true])
+    subgraph NOMATCH["🟡 When Nothing Matches"]
+        NM[No chunks score above 0.6]
+        NM --> HO[LLM returns handoff message\nhandoffRequired: true]
     end
 
-    style QUERY fill:#ede9ff,stroke:#6c63ff
-    style SEARCH fill:#f0f9ff,stroke:#0369a1
-    style STORE fill:#e0f2fe,stroke:#0369a1
-    style LLM_PROMPT fill:#f8fafc,stroke:#94a3b8
-    style ANSWER fill:#dcfce7,stroke:#16a34a
-    style NO_MATCH fill:#fef3c7,stroke:#d97706
+    style QUERY   fill:#ede9ff,stroke:#6c63ff
+    style SEARCH  fill:#f0f9ff,stroke:#0369a1
+    style STORE   fill:#e0f2fe,stroke:#0369a1
+    style PROMPT  fill:#f8fafc,stroke:#94a3b8
+    style RESULT  fill:#dcfce7,stroke:#16a34a
+    style NOMATCH fill:#fef3c7,stroke:#d97706
+    style D4      fill:#fee2e2,stroke:#dc2626
+    style HO      fill:#fef3c7,stroke:#d97706
 ```
+
+**The key rule — the LLM only sees the retrieved chunks, not your whole document library or its own training data.**
+
+| Situation | What happens |
+|---|---|
+| Question matches ingested content | Chunks retrieved, answer grounded in them |
+| Question partially matches | Partial chunks retrieved, answer notes what is missing |
+| Nothing scores above 0.6 | No chunks passed to LLM, handoff triggered |
+| Content not ingested at all | Same as above — handoff |
 
 ---
 
