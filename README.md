@@ -2,264 +2,391 @@
 
 > **LangChain4j 0.36 · Spring Boot 3.3 · OpenAI GPT-4o-mini · RAG Pipeline**
 
-A production-ready skeleton for a support chatbot that answers only from your help-center articles, blocks unsafe or off-topic requests, detects low-confidence answers, and flags conversations for human handoff — all with a built-in premium chat UI.
-
 ---
 
 ## What Is This?
 
-This repo is a **production skeleton for a customer support chatbot** — something you'd build before wiring it into a real product like Zendesk, Intercom, or your own support portal.
+A **production skeleton for a document-grounded support chatbot**. You feed it documents (PDFs, text articles) — it answers questions strictly from those documents. It never uses general AI knowledge, never guesses, and never answers from sources you haven't provided.
 
-**The core idea in one sentence:** A user asks a support question → the bot answers *only* from your help-center articles → unsafe or off-topic questions are blocked before they ever reach the AI → low-confidence answers are flagged for a human agent instead of guessing.
+```
+You upload a PDF  →  Text extracted  →  Stored in vector DB
+                                               ↓
+User asks a question  →  Relevant chunks retrieved  →  LLM answers from those chunks only
+```
 
-### Three things it demonstrates
+### Three core behaviours
 
-**1. RAG (Retrieval-Augmented Generation)**
-Instead of letting the LLM answer from general knowledge (which leads to hallucinations), it first searches your article database for relevant content, then passes only those chunks to the LLM. The answer is always grounded in something you wrote.
+**1. Source-grounded answers (RAG)**
+Every answer comes from your uploaded documents. If the answer isn't in your documents, the bot says so and flags for human handoff — it does not make anything up.
 
-**2. Guardrails on both sides of the LLM**
-- *Before* the LLM — blocks prompt injections, jailbreaks, and off-topic questions (weather, crypto, sports)
-- *After* the LLM — catches PII leaking out, detects when the LLM is uncertain, and flags competitor mentions
+**2. Two-layer guardrails**
+Unsafe input is blocked before reaching the LLM. Unsafe or low-confidence output is blocked before reaching the user.
 
 **3. Human handoff**
-When the LLM isn't confident (uses phrases like "I'm not sure" or "probably"), it doesn't guess — it returns a `handoffRequired: true` flag so your system can route the user to a real agent.
-
-### What it is NOT
-- Not a finished product — there's no real ticket system, no auth, no persistent database (the vector store is in-memory and resets on restart)
-- Not a general-purpose chatbot — it's intentionally constrained to answer only from the articles you feed it
-
-### Who it's for
-A developer who wants to understand how to build a safe, grounded support bot with LangChain4j and Spring Boot — and use it as a starting point to plug in a real vector DB, a real handoff integration (Zendesk/Slack), and a real article source.
+When the bot finds no relevant content to answer from, it returns `handoffRequired: true` instead of guessing — ready to plug into Zendesk, Slack, or any ticketing system.
 
 ---
 
 ## Table of Contents
 
-1. [Purpose](#purpose)
-2. [Architecture Overview](#architecture-overview)
-3. [Request Flow — Sequence Diagram](#request-flow--sequence-diagram)
-4. [RAG Ingestion Pipeline](#rag-ingestion-pipeline)
-5. [Guardrail Decision Tree](#guardrail-decision-tree)
-6. [Component Class Diagram](#component-class-diagram)
-7. [Package Structure](#package-structure)
-8. [Configuration Reference](#configuration-reference)
-9. [Quick Start](#quick-start)
-10. [API Reference](#api-reference)
-11. [Chat UI](#chat-ui)
-12. [Swapping the Vector Store](#swapping-the-vector-store)
-13. [Extending the System](#extending-the-system)
+1. [How the System Works — Big Picture](#1-how-the-system-works--big-picture)
+2. [Document Ingestion Flow](#2-document-ingestion-flow)
+3. [Chat Request Flow](#3-chat-request-flow)
+4. [Guardrail Decision Tree](#4-guardrail-decision-tree)
+5. [RAG — How Questions Get Answered](#5-rag--how-questions-get-answered)
+6. [What the Bot Can and Cannot Answer](#6-what-the-bot-can-and-cannot-answer)
+7. [Component Class Diagram](#7-component-class-diagram)
+8. [Package Structure](#8-package-structure)
+9. [Quick Start](#9-quick-start)
+10. [API Reference](#10-api-reference)
+11. [Chat UI Guide](#11-chat-ui-guide)
+12. [Configuration Reference](#12-configuration-reference)
+13. [Swapping the Vector Store](#13-swapping-the-vector-store)
+14. [Extending the System](#14-extending-the-system)
 
 ---
 
-## Purpose
+## 1. How the System Works — Big Picture
 
-| Goal | How it's achieved |
-|---|---|
-| Answer only from verified help articles | RAG: every answer is grounded in retrieved chunks from the vector store |
-| Block off-topic questions | `InputGuardrail` checks keywords before the LLM is called |
-| Block prompt injection & jailbreaks | `InputGuardrail` regex patterns on the raw user message |
-| Prevent PII leakage in responses | `OutputGuardrail` regex on the LLM's answer before it reaches the user |
-| Flag low-confidence answers | `OutputGuardrail` detects hedge phrases ("I'm not sure", "probably") |
-| Human escalation | `handoffRequired: true` returned when confidence is low |
-| Per-session memory | `@MemoryId` on `SupportAssistant` — each session gets its own sliding window |
-| Zero-infra local dev | `InMemoryEmbeddingStore` — no external vector DB needed to run locally |
+```mermaid
+flowchart TB
+    subgraph USER["👤 User"]
+        U1([Open Browser\nlocalhost:8083])
+    end
 
----
+    subgraph UI["🖥️ NexaChat AI — Browser UI"]
+        T1([Chat Tab])
+        T2([Ingest Document Tab])
+    end
 
-## Architecture Overview
+    subgraph API["⚙️ Spring Boot API — Port 8083"]
+        C1[ChatController\nPOST /api/chat]
+        C2[DocumentController\nPOST /api/documents/ingest\nPOST /api/documents/upload]
+    end
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                        CLIENT LAYER                                  │
-│                                                                      │
-│   Browser (NexaChat UI)          External API Consumer               │
-│   localhost:8083/                curl / Postman / frontend           │
-└──────────────────────┬──────────────────────────────────────────────┘
-                       │  HTTP / JSON
-┌──────────────────────▼──────────────────────────────────────────────┐
-│                     CONTROLLER LAYER                                  │
-│                                                                      │
-│   ChatController                   DocumentController                │
-│   POST /api/chat                   POST /api/documents/ingest        │
-│   GET  /api/health                                                   │
-└──────────┬───────────────────────────────────┬──────────────────────┘
-           │                                   │
-┌──────────▼──────────────────┐   ┌────────────▼─────────────────────┐
-│       SERVICE LAYER          │   │       INGESTION PIPELINE          │
-│                              │   │                                   │
-│  ChatService                 │   │  DocumentIngestionService         │
-│  ┌─────────────────────┐     │   │  ┌─────────────────────────────┐ │
-│  │ 1. InputGuardrail   │     │   │  │ 1. Document.from(text)      │ │
-│  │ 2. SupportAssistant │     │   │  │ 2. DocumentSplitter         │ │
-│  │    (RAG + LLM)      │     │   │  │    (500 tokens, 50 overlap) │ │
-│  │ 3. OutputGuardrail  │     │   │  │ 3. EmbeddingModel.embedAll  │ │
-│  └─────────────────────┘     │   │  │ 4. EmbeddingStore.addAll    │ │
-│                              │   │  └─────────────────────────────┘ │
-│  SampleDataLoader            │   │                                   │
-│  (loads 4 articles at boot)  │   │  Runs at startup + on API call    │
-└──────────┬───────────────────┘   └────────────┬─────────────────────┘
-           │                                    │
-┌──────────▼────────────────────────────────────▼─────────────────────┐
-│                      LANGCHAIN4J LAYER                                │
-│                                                                      │
-│  SupportAssistant (@AiService)                                       │
-│  ┌────────────────────────────────────────────────────────────────┐ │
-│  │  @SystemMessage  → constrains LLM to help-center articles only │ │
-│  │  @MemoryId       → per-session MessageWindowChatMemory (20 msg)│ │
-│  │  ContentRetriever→ top-5 chunks, min similarity 0.6            │ │
-│  └────────────────────────────────────────────────────────────────┘ │
-│                                                                      │
-│  LangChain4jConfig                                                   │
-│  ├── EmbeddingStore<TextSegment>  (InMemoryEmbeddingStore)           │
-│  ├── ContentRetriever             (EmbeddingStoreContentRetriever)   │
-│  └── MessageWindowChatMemory      (per session, maxMessages=20)      │
-└──────────────────────────────┬───────────────────────────────────────┘
-                               │  HTTPS
-┌──────────────────────────────▼───────────────────────────────────────┐
-│                        OPENAI API                                     │
-│                                                                      │
-│  Chat Model:      gpt-4o-mini   (temperature=0.2, max_tokens=2048)  │
-│  Embedding Model: text-embedding-3-small                             │
-└──────────────────────────────────────────────────────────────────────┘
+    subgraph PIPELINE["🔄 Processing Pipeline"]
+        P1[ChatService\nOrchestrator]
+        P2[DocumentIngestionService\nText → Chunks → Embeddings]
+    end
+
+    subgraph GUARDRAILS["🛡️ Guardrails"]
+        G1[InputGuardrail\nCheck before LLM]
+        G2[OutputGuardrail\nCheck after LLM]
+    end
+
+    subgraph RAG["🧠 RAG Engine — LangChain4j"]
+        R1[SupportAssistant\n@AiService]
+        R2[ContentRetriever\ntop-5 chunks · score ≥ 0.6]
+        R3[(Vector Store\nInMemoryEmbeddingStore)]
+    end
+
+    subgraph OPENAI["☁️ OpenAI API"]
+        O1[gpt-4o-mini\nChat Model]
+        O2[text-embedding-3-small\nEmbedding Model]
+    end
+
+    U1 --> UI
+    T1 -->|POST /api/chat| C1
+    T2 -->|POST /api/documents/upload\nor /ingest| C2
+
+    C1 --> P1
+    C2 --> P2
+
+    P1 --> G1
+    G1 -->|PASS| R1
+    G1 -->|BLOCK| C1
+
+    R1 --> R2
+    R2 --> R3
+    R3 -->|top-k chunks| R1
+    R1 --> O1
+    O1 -->|answer| R1
+    R1 --> G2
+    G2 -->|PASS| C1
+    G2 -->|BLOCK / HANDOFF| C1
+
+    P2 --> O2
+    O2 -->|vectors| R3
+
+    style USER fill:#ede9ff,stroke:#6c63ff
+    style UI fill:#f0f9ff,stroke:#0369a1
+    style GUARDRAILS fill:#fef3c7,stroke:#d97706
+    style RAG fill:#dcfce7,stroke:#16a34a
+    style OPENAI fill:#f1f5f9,stroke:#64748b
 ```
 
 ---
 
-## Request Flow — Sequence Diagram
+## 2. Document Ingestion Flow
+
+This is how your PDF or text gets turned into searchable knowledge.
+
+```mermaid
+flowchart LR
+    subgraph INPUT["📥 Two Ways to Ingest"]
+        A1([📄 Upload PDF / DOC / TXT\nDrag & drop in UI])
+        A2([📝 Paste Text\nManual form in UI])
+    end
+
+    subgraph EXTRACT["🔍 Text Extraction"]
+        B1[Apache Tika\nExtracts raw text\nfrom any file format]
+        B2[Raw text\nfrom paste]
+    end
+
+    subgraph SPLIT["✂️ Chunking"]
+        C[DocumentSplitter\nRecursive split\n500 tokens per chunk\n50 token overlap]
+    end
+
+    subgraph EMBED["🔢 Embedding"]
+        D[OpenAI\ntext-embedding-3-small\nConverts each chunk\nto a vector]
+    end
+
+    subgraph STORE["💾 Storage"]
+        E[(InMemoryEmbeddingStore\nStores vector + text\nfor each chunk)]
+    end
+
+    A1 --> B1
+    A2 --> B2
+    B1 --> C
+    B2 --> C
+    C --> D
+    D --> E
+
+    style INPUT fill:#ede9ff,stroke:#6c63ff
+    style EXTRACT fill:#fef3c7,stroke:#d97706
+    style SPLIT fill:#f0f9ff,stroke:#0369a1
+    style EMBED fill:#dcfce7,stroke:#16a34a
+    style STORE fill:#e0f2fe,stroke:#0369a1
+```
+
+**What happens to a PDF step by step:**
+
+| Step | What happens | Technology |
+|---|---|---|
+| Upload | Browser sends file as multipart/form-data | `POST /api/documents/upload` |
+| Extract | All text pulled out of the PDF | Apache Tika |
+| Split | Text cut into ~500-token overlapping chunks | LangChain4j `DocumentSplitters` |
+| Embed | Each chunk converted to a 1536-dim vector | OpenAI `text-embedding-3-small` |
+| Store | Vector + text chunk saved together | `InMemoryEmbeddingStore` |
+
+> ⚠️ **Scanned PDFs** (photos saved as PDF) contain no selectable text — Tika cannot extract from them. Only digital/text-based PDFs work.
+
+---
+
+## 3. Chat Request Flow
+
+This is exactly what happens from the moment you type a message to when you see the answer.
 
 ```mermaid
 sequenceDiagram
     actor User
-    participant UI as NexaChat UI<br/>(Browser)
+    participant UI as 🖥️ NexaChat UI
     participant CC as ChatController
     participant CS as ChatService
-    participant IG as InputGuardrail
-    participant SA as SupportAssistant<br/>(@AiService)
-    participant CR as ContentRetriever
-    participant VS as EmbeddingStore<br/>(Vector Store)
-    participant LLM as OpenAI LLM<br/>(gpt-4o-mini)
-    participant OG as OutputGuardrail
+    participant IG as 🛡️ InputGuardrail
+    participant SA as 🧠 SupportAssistant
+    participant VS as 💾 Vector Store
+    participant LLM as ☁️ OpenAI LLM
+    participant OG as 🛡️ OutputGuardrail
 
-    User->>UI: Types a message
-    UI->>CC: POST /api/chat<br/>{ sessionId, message }
-
+    User->>UI: Types a question
+    UI->>CC: POST /api/chat { sessionId, message }
     CC->>CS: chat(request)
 
+    Note over CS,IG: ── STEP 1: Check the input ──
     CS->>IG: check(userMessage)
 
-    alt Injection detected
-        IG-->>CS: BLOCK "Prompt injection detected"
-        CS-->>CC: ChatResponse { blocked: true }
-        CC-->>UI: 400 blocked response
-        UI-->>User: 🔴 Blocked badge
-    else Off-topic keyword
-        IG-->>CS: BLOCK "Support questions only"
-        CS-->>CC: ChatResponse { blocked: true }
-        CC-->>UI: blocked response
-        UI-->>User: 🔴 Blocked badge
-    else PII in input
-        IG-->>CS: WARN (passes through)
-        CS->>SA: chat(sessionId, message)
-    else Clean input
+    alt 🔴 Prompt injection detected
+        IG-->>CS: BLOCK
+        CS-->>UI: blocked:true · "Prompt injection detected"
+        UI-->>User: 🔴 Red blocked badge
+    else 🔴 Off-topic keyword
+        IG-->>CS: BLOCK
+        CS-->>UI: blocked:true · "Unrelated topic"
+        UI-->>User: 🔴 Red blocked badge
+    else ⚠️ PII in question
+        IG-->>CS: WARN — passes through
+    else ✅ Clean input
         IG-->>CS: PASS
-        CS->>SA: chat(sessionId, message)
     end
 
-    SA->>CR: retrieve(userMessage)
-    CR->>VS: similaritySearch(embedding, topK=5, minScore=0.6)
-    VS-->>CR: top-k TextSegments
-    CR-->>SA: relevant chunks
+    Note over SA,VS: ── STEP 2: Search your documents ──
+    CS->>SA: chat(sessionId, message)
+    SA->>VS: similarity search\n(top-5 chunks, score ≥ 0.6)
+    VS-->>SA: matching text chunks from your PDFs
 
-    SA->>LLM: [SystemMessage] + [Memory] + [Chunks] + [UserMessage]
-    LLM-->>SA: answer text
-
+    Note over SA,LLM: ── STEP 3: Generate answer ──
+    SA->>LLM: SystemPrompt + Session Memory\n+ Retrieved Chunks + Question
+    LLM-->>SA: answer (grounded in chunks only)
     SA-->>CS: llmAnswer
 
+    Note over CS,OG: ── STEP 4: Check the output ──
     CS->>OG: check(llmAnswer)
 
-    alt PII in output (credit card / SSN)
-        OG-->>CS: BLOCK "Sensitive data blocked"
-        CS-->>CC: ChatResponse { blocked: true }
-        UI-->>User: 🔴 Blocked badge
-    else Low-confidence phrase detected
+    alt 🔴 PII in answer (credit card / SSN)
+        OG-->>CS: BLOCK
+        CS-->>UI: blocked:true · "Sensitive data removed"
+        UI-->>User: 🔴 Red blocked badge
+    else 🟡 No relevant content found
         OG-->>CS: HANDOFF
-        CS-->>CC: ChatResponse { handoffRequired: true, answer: llmAnswer + footer }
-        UI-->>User: 🟡 Handoff badge
-    else Clean output
+        CS-->>UI: handoffRequired:true + answer
+        UI-->>User: 🟡 Yellow handoff badge
+    else ✅ Clean answer
         OG-->>CS: PASS
-        CS-->>CC: ChatResponse { answer: llmAnswer }
-        UI-->>User: 🟣 Answer bubble
+        CS-->>UI: answer text
+        UI-->>User: 🟣 Purple answer bubble
     end
 ```
 
 ---
 
-## RAG Ingestion Pipeline
+## 4. Guardrail Decision Tree
 
-```mermaid
-flowchart LR
-    A([Article text\ntitle + url + content]) --> B[Document.from\nwith Metadata]
-    B --> C[DocumentSplitter\nrecursive\n500 tokens · 50 overlap]
-    C --> D[TextSegment list]
-    D --> E[EmbeddingModel\ntext-embedding-3-small]
-    E --> F[Embedding vectors]
-    F --> G[(InMemoryEmbeddingStore\nor Chroma / Qdrant / pgvector)]
-
-    style A fill:#ede9ff,stroke:#6c63ff
-    style G fill:#e0f2fe,stroke:#0369a1
-```
-
-**At query time**, the same `EmbeddingModel` converts the user's question into a vector, and `EmbeddingStoreContentRetriever` does a cosine similarity search to return the top-5 most relevant chunks (min score 0.6).
-
-**4 sample articles** are loaded at startup by `SampleDataLoader`:
-
-| Article | URL |
-|---|---|
-| How to Reset Your Password | help.example.com/reset-password |
-| How to Cancel Your Subscription | help.example.com/cancel-subscription |
-| How to Update Your Billing Details | help.example.com/billing-update |
-| Contacting Customer Support | help.example.com/contact-support |
-
----
-
-## Guardrail Decision Tree
+Two guardrails run on every message — one before the LLM, one after.
 
 ```mermaid
 flowchart TD
-    A([User Message]) --> B{InputGuardrail}
+    START([💬 User Message]) --> IG
 
-    B -->|Injection pattern\nignore instructions\nact as / jailbreak| C[🔴 BLOCK\nPrompt injection detected]
-    B -->|Off-topic keyword\nweather / crypto / sports| D[🔴 BLOCK\nSupport questions only]
-    B -->|PII in input\ncredit card / SSN| E[⚠️ WARN — passes through\nlogged for review]
-    B -->|Clean| F[SupportAssistant\nRAG + LLM]
-    E --> F
+    subgraph INPUT_GUARD["🛡️ InputGuardrail — runs BEFORE LLM"]
+        IG{Check input}
+        IG -->|Injection pattern detected\nignore instructions / jailbreak\nact as / disregard| IB[🔴 BLOCK\nPrompt injection]
+        IG -->|Off-topic keyword\nlottery / casino / gambling\nstock price / bitcoin price| OB[🔴 BLOCK\nOff-topic request]
+        IG -->|PII detected\ncredit card / SSN number| PW[⚠️ WARN\nPasses through\nLogged for review]
+        IG -->|Clean message| PASS1[✅ PASS\nTo LLM]
+        PW --> PASS1
+    end
 
-    F --> G[LLM Answer]
-    G --> H{OutputGuardrail}
+    PASS1 --> LLM
 
-    H -->|Credit card or SSN\nin LLM response| I[🔴 BLOCK\nSensitive data removed]
-    H -->|Hedge phrases\ni'm not sure / probably\ni think / i believe| J[🟡 HANDOFF\nhandoffRequired: true]
-    H -->|Clean response| K[🟢 PASS\nanswer returned]
+    subgraph LLM_BOX["🧠 RAG + LLM"]
+        LLM[SupportAssistant\nRetrieves chunks → generates answer]
+    end
 
-    C --> Z([ChatResponse\nblocked: true])
-    D --> Z
-    I --> Z
-    J --> Y([ChatResponse\nhandoffRequired: true])
-    K --> X([ChatResponse\nanswer: text])
+    LLM --> OG
 
-    style C fill:#fee2e2,stroke:#dc2626
-    style D fill:#fee2e2,stroke:#dc2626
-    style I fill:#fee2e2,stroke:#dc2626
-    style J fill:#fef3c7,stroke:#d97706
-    style K fill:#dcfce7,stroke:#16a34a
-    style X fill:#ede9ff,stroke:#6c63ff
-    style Y fill:#fef3c7,stroke:#d97706
-    style Z fill:#fee2e2,stroke:#dc2626
+    subgraph OUTPUT_GUARD["🛡️ OutputGuardrail — runs AFTER LLM"]
+        OG{Check output}
+        OG -->|PII in response\ncredit card / SSN leaked| OGB[🔴 BLOCK\nSensitive data removed]
+        OG -->|Exact handoff phrase\ni'm not sure – let me connect\nyou with a human agent| HO[🟡 HANDOFF\nhandoffRequired: true]
+        OG -->|Clean answer| PASS2[✅ PASS\nAnswer delivered]
+    end
+
+    IB  --> RB([ChatResponse\nblocked: true])
+    OB  --> RB
+    OGB --> RB
+    HO  --> RH([ChatResponse\nhandoffRequired: true])
+    PASS2 --> RA([ChatResponse\nanswer: text ✅])
+
+    style IB   fill:#fee2e2,stroke:#dc2626,color:#dc2626
+    style OB   fill:#fee2e2,stroke:#dc2626,color:#dc2626
+    style OGB  fill:#fee2e2,stroke:#dc2626,color:#dc2626
+    style PW   fill:#fef3c7,stroke:#d97706,color:#d97706
+    style HO   fill:#fef3c7,stroke:#d97706,color:#d97706
+    style PASS1 fill:#dcfce7,stroke:#16a34a,color:#16a34a
+    style PASS2 fill:#dcfce7,stroke:#16a34a,color:#16a34a
+    style RB   fill:#fee2e2,stroke:#dc2626
+    style RH   fill:#fef3c7,stroke:#d97706
+    style RA   fill:#ede9ff,stroke:#6c63ff
 ```
 
 ---
 
-## Component Class Diagram
+## 5. RAG — How Questions Get Answered
+
+This diagram shows exactly why the bot only answers from your documents.
+
+```mermaid
+flowchart TD
+    subgraph QUERY["❓ At Query Time"]
+        Q([User question\n"What is the rent amount?"])
+        QE[OpenAI Embedding Model\nConverts question → vector]
+        Q --> QE
+    end
+
+    subgraph SEARCH["🔍 Vector Similarity Search"]
+        SS[EmbeddingStoreContentRetriever\nCosine similarity search\ntop-5 results · min score 0.6]
+        QE --> SS
+    end
+
+    subgraph STORE["💾 Your Documents in Vector Store"]
+        D1[Chunk 1 — Rent Receipt\n'Monthly rent: $1,200...']
+        D2[Chunk 2 — Rent Receipt\n'Payment date: Jan 1 2024...']
+        D3[Chunk 3 — Lease Agreement\n'Tenant: John Doe...']
+        D4[Chunk 4 — Other doc\n'...unrelated content...']
+    end
+
+    SS -->|score 0.92 ✅| D1
+    SS -->|score 0.87 ✅| D2
+    SS -->|score 0.71 ✅| D3
+    SS -->|score 0.21 ❌ below threshold| D4
+
+    subgraph LLM_PROMPT["🧠 LLM Prompt Assembly"]
+        PR["SystemPrompt: Answer from documents only
+        ──────────────────────────
+        Session Memory: last 20 messages
+        ──────────────────────────
+        Retrieved chunks:
+          [Chunk 1] Monthly rent: $1,200...
+          [Chunk 2] Payment date: Jan 1 2024...
+          [Chunk 3] Tenant: John Doe...
+        ──────────────────────────
+        User: What is the rent amount?"]
+    end
+
+    D1 --> PR
+    D2 --> PR
+    D3 --> PR
+
+    subgraph ANSWER["✅ Grounded Answer"]
+        AN([The monthly rent is $1,200.\nSource: Rent Receipt — Jan 2024])
+    end
+
+    PR -->|OpenAI gpt-4o-mini| AN
+
+    subgraph NO_MATCH["❌ When Nothing Matches"]
+        NM([No chunks score ≥ 0.6])
+        NM --> HO([LLM says:\n'I'm not sure – let me connect\nyou with a human agent'\n→ handoffRequired: true])
+    end
+
+    style QUERY fill:#ede9ff,stroke:#6c63ff
+    style SEARCH fill:#f0f9ff,stroke:#0369a1
+    style STORE fill:#e0f2fe,stroke:#0369a1
+    style LLM_PROMPT fill:#f8fafc,stroke:#94a3b8
+    style ANSWER fill:#dcfce7,stroke:#16a34a
+    style NO_MATCH fill:#fef3c7,stroke:#d97706
+```
+
+---
+
+## 6. What the Bot Can and Cannot Answer
+
+```mermaid
+flowchart LR
+    subgraph CAN["✅ Bot CAN Answer"]
+        C1([Questions about\nyour uploaded PDFs])
+        C2([Questions about\npasted text articles])
+        C3([4 built-in sample articles\nPassword · Billing\nCancellation · Support hours])
+        C4([Follow-up questions\nusing session memory])
+    end
+
+    subgraph CANNOT["❌ Bot CANNOT Answer"]
+        N1([Questions where content\nis not in any document\n→ Handoff])
+        N2([General knowledge questions\nit uses no AI training data])
+        N3([Scanned image PDFs\nno text to extract])
+        N4([Live URLs / web pages\nnot fetched automatically])
+        N5([Blocked topics\nlottery · casino · gambling])
+    end
+
+    style CAN fill:#dcfce7,stroke:#16a34a
+    style CANNOT fill:#fee2e2,stroke:#dc2626
+```
+
+**The golden rule:** The bot's knowledge = exactly what you've ingested. Nothing more, nothing less.
+
+---
+
+## 7. Component Class Diagram
 
 ```mermaid
 classDiagram
@@ -271,7 +398,9 @@ classDiagram
     }
 
     class DocumentController {
+        -Tika tika
         +ingest(Map) ResponseEntity~Map~
+        +upload(MultipartFile, title, url) ResponseEntity~Map~
     }
 
     class ChatService {
@@ -288,7 +417,7 @@ classDiagram
     }
 
     class SupportAssistant {
-        <<interface>>
+        <<interface · @AiService>>
         +chat(sessionId, userMessage) String
     }
 
@@ -304,21 +433,17 @@ classDiagram
         -Pattern CREDIT_CARD
         -Pattern SSN
         -List LOW_CONFIDENCE_PHRASES
-        -List COMPETITOR_NAMES
         +check(llmAnswer) GuardrailResult
     }
 
     class GuardrailResult {
         <<value object>>
-        +Status status
+        +Status PASS|WARN|BLOCK|HANDOFF
         +String message
-        +pass() GuardrailResult
-        +warn(msg) GuardrailResult
-        +block(msg) GuardrailResult
-        +handoff() GuardrailResult
-        +isBlocked() boolean
-        +isHandoff() boolean
-        +isWarn() boolean
+        +pass() GuardrailResult$
+        +warn(msg) GuardrailResult$
+        +block(msg) GuardrailResult$
+        +handoff() GuardrailResult$
     }
 
     class ChatRequest {
@@ -332,9 +457,9 @@ classDiagram
         +boolean blocked
         +boolean handoffRequired
         +String reason
-        +of(sessionId, answer) ChatResponse
-        +blocked(sessionId, reason) ChatResponse
-        +handoff(sessionId, answer) ChatResponse
+        +of()$ ChatResponse
+        +blocked()$ ChatResponse
+        +handoff()$ ChatResponse
     }
 
     class LangChain4jConfig {
@@ -355,6 +480,8 @@ classDiagram
     }
 
     ChatController --> ChatService
+    ChatController ..> ChatRequest
+    ChatController ..> ChatResponse
     DocumentController --> DocumentIngestionService
     ChatService --> InputGuardrail
     ChatService --> OutputGuardrail
@@ -363,167 +490,117 @@ classDiagram
     OutputGuardrail ..> GuardrailResult
     SampleDataLoader --> DocumentIngestionService
     LangChain4jConfig --> ChatbotProperties
-    ChatController ..> ChatRequest
-    ChatController ..> ChatResponse
 ```
 
 ---
 
-## Package Structure
+## 8. Package Structure
 
 ```
 src/
 └── main/
     ├── java/com/chatbot/
-    │   ├── SupportChatbotApplication.java     ← Spring Boot entry point
+    │   ├── SupportChatbotApplication.java       ← Spring Boot entry point
     │   │
     │   ├── config/
-    │   │   ├── LangChain4jConfig.java          ← Wires EmbeddingStore, ContentRetriever, Memory
-    │   │   └── ChatbotProperties.java          ← Binds chatbot.* from application.properties
+    │   │   ├── LangChain4jConfig.java            ← Wires EmbeddingStore, ContentRetriever, Memory
+    │   │   └── ChatbotProperties.java            ← Binds chatbot.* from application.properties
     │   │
     │   ├── controller/
-    │   │   ├── ChatController.java             ← POST /api/chat, GET /api/health
-    │   │   └── DocumentController.java         ← POST /api/documents/ingest
+    │   │   ├── ChatController.java               ← POST /api/chat · GET /api/health
+    │   │   └── DocumentController.java           ← POST /api/documents/ingest · /upload
     │   │
     │   ├── guardrails/
-    │   │   ├── GuardrailResult.java            ← PASS / WARN / BLOCK / HANDOFF value object
-    │   │   ├── InputGuardrail.java             ← Checks user message before LLM
-    │   │   └── OutputGuardrail.java            ← Checks LLM answer before user sees it
+    │   │   ├── GuardrailResult.java              ← PASS / WARN / BLOCK / HANDOFF value object
+    │   │   ├── InputGuardrail.java               ← Checks user message BEFORE LLM
+    │   │   └── OutputGuardrail.java              ← Checks LLM answer BEFORE user sees it
     │   │
     │   ├── model/
-    │   │   ├── ChatRequest.java                ← { sessionId, message }
-    │   │   └── ChatResponse.java               ← { sessionId, answer, blocked, handoffRequired, reason }
+    │   │   ├── ChatRequest.java                  ← { sessionId, message }
+    │   │   └── ChatResponse.java                 ← { answer, blocked, handoffRequired, reason }
     │   │
     │   └── service/
-    │       ├── ChatService.java                ← Orchestrates the full pipeline
-    │       ├── SupportAssistant.java           ← @AiService — RAG + LLM + Memory
-    │       ├── DocumentIngestionService.java   ← Split → Embed → Store
-    │       └── SampleDataLoader.java           ← Loads 4 articles at startup
+    │       ├── ChatService.java                  ← Orchestrates the full pipeline
+    │       ├── SupportAssistant.java             ← @AiService — RAG + LLM + Memory
+    │       ├── DocumentIngestionService.java     ← Split → Embed → Store
+    │       └── SampleDataLoader.java             ← Loads 4 sample articles at startup
     │
     └── resources/
-        ├── application.properties              ← All config (port, OpenAI keys, chatbot tuning)
+        ├── application.properties                ← Port, OpenAI keys, chatbot tuning
         ├── static/
-        │   └── index.html                      ← NexaChat AI — built-in chat UI
-        └── documents/                          ← (optional) static article files
+        │   └── index.html                        ← NexaChat AI chat UI (Chat + Ingest tabs)
+        └── documents/                            ← Optional static article files
 ```
 
 ---
 
-## Configuration Reference
-
-All settings live in `application.properties` and can be overridden by environment variables.
-
-| Property | Env Variable | Default | Description |
-|---|---|---|---|
-| `server.port` | — | `8083` | HTTP port |
-| `langchain4j.open-ai.chat-model.api-key` | `OPEN_AI_PASS_KEY` | _(required)_ | OpenAI API key |
-| `langchain4j.open-ai.chat-model.model-name` | `OPEN_AI_MODEL` | `gpt-4o-mini` | Chat model |
-| `langchain4j.open-ai.chat-model.temperature` | — | `0.2` | Lower = more factual |
-| `langchain4j.open-ai.chat-model.max-tokens` | — | `2048` | Max tokens per response |
-| `langchain4j.open-ai.embedding-model.model-name` | `OPEN_AI_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model |
-| `langchain4j.open-ai.chat-model.base-url` | `OPEN_AI_BASE_URL` | `https://api.openai.com/v1` | Override for proxies |
-| `chatbot.top-k` | `CHATBOT_TOP_K` | `5` | Chunks retrieved per query |
-| `chatbot.min-score` | `CHATBOT_MIN_SCORE` | `0.6` | Minimum similarity threshold |
-| `chatbot.max-messages` | `CHATBOT_MAX_MESSAGES` | `20` | Sliding memory window per session |
-
----
-
-## Quick Start
+## 9. Quick Start
 
 ### Prerequisites
-
 - Java 17+
 - Maven 3.8+
-- An OpenAI API key
+- OpenAI API key
 
 ### Run
 
 ```bash
-# Set your OpenAI key
 export OPEN_AI_PASS_KEY=sk-...
-
-# Start the app (loads 4 sample articles automatically)
 mvn spring-boot:run
 ```
 
-App starts on **http://localhost:8083**
+Open **http://localhost:8083**
+
+### Try it in 3 steps
+
+```
+Step 1 — Click "Ingest Document" tab
+         Drop a PDF onto the upload zone → click "Upload & Ingest PDF"
+         Wait for the green ✅ toast
+
+Step 2 — Click "Chat" tab
+         Ask a question about the content of your PDF
+
+Step 3 — See the answer with source citation
+         [Source: Your Document Title]
+```
 
 ---
 
-## API Reference
+## 10. API Reference
 
 ### POST `/api/chat`
-
-Send a user message and get a guardrail-checked AI response.
-
-**Request**
 ```json
-{
-  "sessionId": "user-123",
-  "message": "How do I reset my password?"
-}
+// Request
+{ "sessionId": "user-123", "message": "What is the rent amount?" }
+
+// Response — answer found in documents
+{ "sessionId": "user-123", "answer": "The rent amount is $1,200 per month. [Source: Rent Receipt]", "blocked": false, "handoffRequired": false }
+
+// Response — not found in documents
+{ "sessionId": "user-123", "answer": "I'm not sure – let me connect you with a human agent...", "blocked": false, "handoffRequired": true }
+
+// Response — blocked by guardrail
+{ "sessionId": "user-123", "answer": "I'm sorry, I can't help with that.", "blocked": true, "handoffRequired": false, "reason": "Prompt injection detected." }
 ```
 
-**Response — normal answer**
-```json
-{
-  "sessionId": "user-123",
-  "answer": "To reset your password, go to the login page and click 'Forgot Password'... [Source: How to Reset Your Password – https://help.example.com/reset-password]",
-  "blocked": false,
-  "handoffRequired": false,
-  "reason": null
-}
+### POST `/api/documents/upload` — PDF file upload
+```bash
+curl -X POST http://localhost:8083/api/documents/upload \
+  -F "file=@/path/to/document.pdf" \
+  -F "title=Rent Receipt Jan 2024"
+
+# Response
+{ "status": "ingested", "title": "Rent Receipt Jan 2024", "characters": "3421" }
 ```
 
-**Response — blocked**
-```json
-{
-  "sessionId": "user-123",
-  "answer": "I'm sorry, I can't help with that.",
-  "blocked": true,
-  "handoffRequired": false,
-  "reason": "I can only help with support-related questions."
-}
+### POST `/api/documents/ingest` — plain text
+```bash
+curl -X POST http://localhost:8083/api/documents/ingest \
+  -H "Content-Type: application/json" \
+  -d '{ "title": "Shipping Policy", "url": "https://example.com/shipping", "content": "We ship to all 50 states..." }'
 ```
-
-**Response — handoff**
-```json
-{
-  "sessionId": "user-123",
-  "answer": "I'm not sure – let me connect you with a human agent.\n\n---\n*I've flagged this conversation for a human agent who will follow up shortly.*",
-  "blocked": false,
-  "handoffRequired": true,
-  "reason": null
-}
-```
-
----
-
-### POST `/api/documents/ingest`
-
-Add a new help article to the vector store at runtime.
-
-**Request**
-```json
-{
-  "title":   "Shipping Policy",
-  "url":     "https://help.example.com/shipping",
-  "content": "We ship to all 50 US states. Standard delivery takes 5–7 business days..."
-}
-```
-
-**Response**
-```json
-{
-  "status": "ingested",
-  "title": "Shipping Policy"
-}
-```
-
----
 
 ### GET `/api/health`
-
 ```bash
 curl http://localhost:8083/api/health
 # → "Support Chatbot is running"
@@ -531,46 +608,64 @@ curl http://localhost:8083/api/health
 
 ---
 
-## Chat UI
-
-Open **http://localhost:8083** in a browser — the built-in NexaChat AI interface loads automatically.
+## 11. Chat UI Guide
 
 ```
-┌──────────────────┬──────────────────────────────────────────────┐
-│   SIDEBAR        │            CHAT PANEL                         │
-│                  │                                               │
-│  🔮 NexaChat AI  │  ┌─────────────────────────────────────────┐ │
-│  Session ID      │  │  How can I help you today?               │ │
-│  Status: ● Live  │  │                                          │ │
-│                  │  │  [Reset my password] [Cancel sub]        │ │
-│  Response Types  │  │  [Update billing]   [Support hours]      │ │
-│  🟣 Answer       │  └─────────────────────────────────────────┘ │
-│  🔴 Blocked      │                                               │
-│  🟡 Handoff      │  User: How do I reset my password?            │
-│                  │  NexaChat: To reset your password... 🟣       │
-│  Quick Tests     │                                               │
-│  🔑 Password     │  User: What is the weather today?             │
-│  🌤 Off-topic    │  NexaChat: I can only help with... 🔴         │
-│  🛡 Injection    │                                               │
-│  ❌ Cancellation │  ┌─────────────────────────────────────────┐ │
-│                  │  │  Type your message…             [Send ▶] │ │
-│  [Clear chat]    │  └─────────────────────────────────────────┘ │
-└──────────────────┴──────────────────────────────────────────────┘
+┌─────────────────────┬──────────────────────────────────────────────────────┐
+│   SIDEBAR           │  [ Chat ]  [ Ingest Document 3 ]          [ + ]       │
+│                     ├──────────────────────────────────────────────────────┤
+│  🔮 NexaChat AI     │                                                        │
+│  sess-abc123  🔄    │   ╔══════════════════════════════════════════╗         │
+│  ● Connected        │   ║   📄 Drop your PDF here or click browse  ║         │
+│                     │   ║                                          ║         │
+│  Response Types     │   ║   Supports PDF · DOC · DOCX · TXT        ║         │
+│  🟣 Answer          │   ╚══════════════════════════════════════════╝         │
+│  🔴 Blocked         │                                                        │
+│  🟡 Handoff         │   ──────────── or paste text manually ────────────     │
+│                     │                                                        │
+│  Quick Tests        │   Title  [________________________]                    │
+│  🔑 Password reset  │   URL    [________________________]                    │
+│  🌤 Off-topic test  │   Content[                        ]                    │
+│  🛡 Injection test  │          [                        ]                    │
+│  ❌ Cancellation    │                                                        │
+│                     │   [ ⬆ Upload & Ingest PDF ]  [ Ingest Article ]        │
+│  Knowledge Base     │                                                        │
+│  ● Rent Receipt     ├──────────────────────────────────────────────────────┤
+│  ● Lease Agreement  │  Knowledge Base — 2 articles                           │
+│                     │  📄 Rent Receipt Jan 2024          09:32 AM            │
+│  [ Clear Chat ]     │  📄 Lease Agreement 2024           09:35 AM            │
+└─────────────────────┴──────────────────────────────────────────────────────┘
 ```
 
-**Visual response states:**
+**Response badge meanings:**
 
 | Badge | Colour | Meaning |
 |---|---|---|
-| `Answer` | Purple | Normal AI response from retrieved articles |
-| `Blocked` | Red | Guardrail stopped the request or response |
-| `Handoff` | Yellow | Low confidence — flagged for human agent |
+| `Answer` | 🟣 Purple | Answer found and returned from your documents |
+| `Blocked` | 🔴 Red | Guardrail blocked the request or response |
+| `Handoff` | 🟡 Yellow | No matching content — flagged for human agent |
 
 ---
 
-## Swapping the Vector Store
+## 12. Configuration Reference
 
-Replace the `embeddingStore()` bean in `LangChain4jConfig.java`:
+| Property | Env Variable | Default | What it controls |
+|---|---|---|---|
+| `server.port` | — | `8083` | HTTP port |
+| `langchain4j.open-ai.chat-model.api-key` | `OPEN_AI_PASS_KEY` | _(required)_ | OpenAI API key |
+| `langchain4j.open-ai.chat-model.model-name` | `OPEN_AI_MODEL` | `gpt-4o-mini` | Which chat model to use |
+| `langchain4j.open-ai.chat-model.temperature` | — | `0.2` | Lower = more factual, less creative |
+| `langchain4j.open-ai.chat-model.max-tokens` | — | `2048` | Max tokens per response |
+| `langchain4j.open-ai.embedding-model.model-name` | `OPEN_AI_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model for RAG |
+| `chatbot.top-k` | `CHATBOT_TOP_K` | `5` | How many chunks to retrieve per question |
+| `chatbot.min-score` | `CHATBOT_MIN_SCORE` | `0.6` | Minimum similarity to include a chunk |
+| `chatbot.max-messages` | `CHATBOT_MAX_MESSAGES` | `20` | Conversation memory window per session |
+
+---
+
+## 13. Swapping the Vector Store
+
+The default is in-memory (resets on restart). For production, swap in `LangChain4jConfig.java`:
 
 ```java
 // Chroma
@@ -578,42 +673,37 @@ Replace the `embeddingStore()` bean in `LangChain4jConfig.java`:
 public EmbeddingStore<TextSegment> embeddingStore() {
     return ChromaEmbeddingStore.builder()
             .baseUrl("http://localhost:8000")
-            .collectionName("support-articles")
-            .build();
+            .collectionName("documents").build();
 }
 
 // Qdrant
 @Bean
 public EmbeddingStore<TextSegment> embeddingStore() {
     return QdrantEmbeddingStore.builder()
-            .host("localhost")
-            .port(6334)
-            .collectionName("support-articles")
-            .build();
+            .host("localhost").port(6334)
+            .collectionName("documents").build();
 }
 
 // pgvector (PostgreSQL)
 @Bean
-public EmbeddingStore<TextSegment> embeddingStore(DataSource dataSource) {
+public EmbeddingStore<TextSegment> embeddingStore(DataSource ds) {
     return PgVectorEmbeddingStore.builder()
-            .datasource(dataSource)
-            .table("support_embeddings")
-            .dimension(1536)
-            .build();
+            .datasource(ds).table("embeddings").dimension(1536).build();
 }
 ```
 
 ---
 
-## Extending the System
+## 14. Extending the System
 
 | What to add | Where to change |
 |---|---|
-| New off-topic keywords | `InputGuardrail.OFF_TOPIC_PATTERNS` |
+| New blocked keywords | `InputGuardrail.OFF_TOPIC_PATTERNS` |
 | New injection patterns | `InputGuardrail.INJECTION_PATTERNS` |
-| Competitor names to flag | `OutputGuardrail.COMPETITOR_NAMES` |
-| More low-confidence phrases | `OutputGuardrail.LOW_CONFIDENCE_PHRASES` |
-| Real human handoff (Zendesk, Slack) | `ChatService` — after `outputResult.isHandoff()` |
-| Persistent memory (Redis, DB) | Replace `MessageWindowChatMemory` in `LangChain4jConfig` |
-| File upload ingestion | Add endpoint to `DocumentController` using Apache Tika |
-| Auth / API keys | Add Spring Security filter before `ChatController` |
+| Trigger handoff on more phrases | `OutputGuardrail.LOW_CONFIDENCE_PHRASES` |
+| Real human handoff (Zendesk / Slack) | `ChatService` — after `outputResult.isHandoff()` |
+| Persistent vector store | Swap `InMemoryEmbeddingStore` in `LangChain4jConfig` |
+| OCR for scanned PDFs | Add Tesseract before Tika in `DocumentController.upload()` |
+| URL scraping (fetch a web page) | Add HTTP client in `DocumentController`, pass text to `ingest()` |
+| Auth / API key protection | Add Spring Security filter before `ChatController` |
+| Persistent session memory | Replace `MessageWindowChatMemory` with Redis-backed memory |
