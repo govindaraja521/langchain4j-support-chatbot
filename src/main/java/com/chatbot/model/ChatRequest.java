@@ -1,0 +1,26 @@
+package com.chatbot.model;
+
+/**
+ * Incoming chat request payload.
+ */
+public class ChatRequest {
+
+    /** Unique session ID – used to maintain per-user conversation memory. */
+    private String sessionId;
+
+    /** The user's message. */
+    private String message;
+
+    public ChatRequest() {}
+
+    public ChatRequest(String sessionId, String message) {
+        this.sessionId = sessionId;
+        this.message = message;
+    }
+
+    public String getSessionId() { return sessionId; }
+    public void setSessionId(String sessionId) { this.sessionId = sessionId; }
+
+    public String getMessage() { return message; }
+    public void setMessage(String message) { this.message = message; }
+}
