@@ -68,7 +68,7 @@ flowchart TB
 
     subgraph PIPELINE["🔄 Processing Pipeline"]
         P1[ChatService\nOrchestrator]
-        P2[DocumentIngestionService\nText → Chunks → Embeddings]
+        P2[DocumentIngestionService\nText → Chunks → Embeddings + BM25]
     end
 
     subgraph GUARDRAILS["🛡️ Guardrails"]
@@ -76,10 +76,15 @@ flowchart TB
         G2[OutputGuardrail\nCheck after LLM]
     end
 
+    subgraph RETRIEVAL["🔍 Hybrid Retrieval — RetrievalService"]
+        RS[RetrievalService\nVector + BM25 → RRF fusion\nPre-LLM relevance gate]
+        R3[(Vector Store\nInMemoryEmbeddingStore)]
+        BM[(BM25Index\nKeyword index)]
+    end
+
     subgraph RAG["🧠 RAG Engine — LangChain4j"]
         R1[SupportAssistant\n@AiService]
-        R2[ContentRetriever\ntop-5 chunks · score ≥ 0.6]
-        R3[(Vector Store\nInMemoryEmbeddingStore)]
+        R2[ContentRetriever\nHybrid top-k chunks]
     end
 
     subgraph OPENAI["☁️ OpenAI API"]
@@ -95,12 +100,16 @@ flowchart TB
     C2 --> P2
 
     P1 --> G1
-    G1 -->|PASS| R1
+    G1 -->|PASS| RS
     G1 -->|BLOCK| C1
+    RS -->|score ≥ threshold| R1
+    RS -->|score below threshold| C1
 
     R1 --> R2
     R2 --> R3
-    R3 -->|top-k chunks| R1
+    R2 --> BM
+    R3 -->|vector hits| R2
+    BM -->|keyword hits| R2
     R1 --> O1
     O1 -->|answer| R1
     R1 --> G2
@@ -109,10 +118,12 @@ flowchart TB
 
     P2 --> O2
     O2 -->|vectors| R3
+    P2 -->|tokens| BM
 
     style USER fill:#ede9ff,stroke:#6c63ff
     style UI fill:#f0f9ff,stroke:#0369a1
     style GUARDRAILS fill:#fef3c7,stroke:#d97706
+    style RETRIEVAL fill:#e0f2fe,stroke:#0369a1
     style RAG fill:#dcfce7,stroke:#16a34a
     style OPENAI fill:#f1f5f9,stroke:#64748b
 ```
@@ -196,8 +207,10 @@ sequenceDiagram
     participant CC as ChatController
     participant CS as ChatService
     participant IG as 🛡️ InputGuardrail
-    participant SA as 🧠 SupportAssistant
+    participant RS as 🔍 RetrievalService
     participant VS as 💾 Vector Store
+    participant BM as 📋 BM25Index
+    participant SA as 🧠 SupportAssistant
     participant LLM as ☁️ OpenAI LLM
     participant OG as 🛡️ OutputGuardrail
 
@@ -222,24 +235,40 @@ sequenceDiagram
         IG-->>CS: PASS
     end
 
-    Note over SA,VS: ── STEP 2: Search your documents ──
-    CS->>SA: chat(sessionId, message)
-    SA->>VS: similarity search\n(top-5 chunks, score ≥ 0.6)
-    VS-->>SA: matching text chunks from your PDFs
+    Note over CS,RS: ── STEP 2: Hybrid relevance gate ──
+    CS->>RS: bestScore(userMessage)
+    RS->>VS: vector search (topK×2 candidates)
+    RS->>BM: BM25 keyword search (topK×2 candidates)
+    VS-->>RS: ranked vector hits
+    BM-->>RS: ranked keyword hits
+    Note over RS: RRF fusion → sort → topK
+    RS-->>CS: bestVectorScore
 
-    Note over SA,LLM: ── STEP 3: Generate answer ──
-    SA->>LLM: SystemPrompt + Session Memory\n+ Retrieved Chunks + Question
+    alt 🟡 Score below threshold (0.6)
+        CS-->>UI: noContent response
+        UI-->>User: 🟡 No relevant content found
+    end
+
+    Note over SA,VS: ── STEP 3: Retrieve context for LLM ──
+    CS->>SA: chat(sessionId, message)
+    SA->>VS: hybrid search via ContentRetriever
+    SA->>BM: hybrid search via ContentRetriever
+    VS-->>SA: fused top-k chunks
+    BM-->>SA: fused top-k chunks
+
+    Note over SA,LLM: ── STEP 4: Generate answer ──
+    SA->>LLM: SystemPrompt + Session Memory\n+ Fused Chunks + Question
     LLM-->>SA: answer (grounded in chunks only)
     SA-->>CS: llmAnswer
 
-    Note over CS,OG: ── STEP 4: Check the output ──
+    Note over CS,OG: ── STEP 5: Check the output ──
     CS->>OG: check(llmAnswer)
 
     alt 🔴 PII in answer (credit card / SSN)
         OG-->>CS: BLOCK
         CS-->>UI: blocked:true · "Sensitive data removed"
         UI-->>User: 🔴 Red blocked badge
-    else 🟡 No relevant content found
+    else 🟡 Low-confidence handoff phrase
         OG-->>CS: HANDOFF
         CS-->>UI: handoffRequired:true + answer
         UI-->>User: 🟡 Yellow handoff badge
@@ -316,60 +345,68 @@ flowchart TD
         Q --> QE
     end
 
-    subgraph SEARCH["🔍 Step 2 — Search Vector Store"]
-        SS[EmbeddingStoreContentRetriever\nCosine similarity search\ntop-5 chunks · min score 0.6]
-        QE --> SS
+    subgraph HYBRID["🔍 Step 2 — Hybrid Search"]
+        direction LR
+        VS[Vector Search\nCosine similarity\ntopK×2 candidates]
+        BM[BM25 Keyword Search\nTerm frequency + IDF\ntopK×2 candidates]
+        RRF[RRF Fusion\nα=bm25Weight · k=60\nScore = α÷60+bRank + 1-α÷60+vRank]
+        QE --> VS
+        QE --> BM
+        VS -->|ranked vector hits| RRF
+        BM -->|ranked keyword hits| RRF
+    end
+
+    subgraph GATE["🚦 Step 3 — Relevance Gate"]
+        RRF --> BEST[Best vector score\nfrom fused results]
+        BEST -->|score ≥ 0.6| PASS[✅ Proceed to LLM]
+        BEST -->|score below 0.6| SKIP[🟡 Skip LLM\nReturn noContent]
     end
 
     subgraph STORE["💾 Your Ingested Documents"]
-        D1[Chunk A · score 0.92 ✅\nHighly relevant]
-        D2[Chunk B · score 0.87 ✅\nHighly relevant]
-        D3[Chunk C · score 0.71 ✅\nRelevant]
-        D4[Chunk D · score 0.21 ❌\nBelow threshold — excluded]
+        D1[Chunk A · vScore 0.92 ✅\nHighly relevant]
+        D2[Chunk B · vScore 0.87 ✅\nHighly relevant — BM25 boosted]
+        D3[Chunk C · vScore 0.71 ✅\nRelevant]
+        D4[Chunk D · vScore 0.21 ❌\nBelow threshold — excluded]
     end
 
-    SS --> D1
-    SS --> D2
-    SS --> D3
-    SS --> D4
+    RRF --> D1
+    RRF --> D2
+    RRF --> D3
+    RRF --> D4
 
-    subgraph PROMPT["🧠 Step 3 — Build LLM Prompt"]
-        PR[System instruction + Session memory\n+ Retrieved chunks A, B, C\n+ User question\nSent to OpenAI gpt-4o-mini]
+    subgraph PROMPT["🧠 Step 4 — Build LLM Prompt"]
+        PR[System instruction + Session memory\n+ Fused chunks A, B, C\n+ User question\nSent to OpenAI gpt-4o-mini]
     end
 
     D1 --> PROMPT
     D2 --> PROMPT
     D3 --> PROMPT
 
-    subgraph RESULT["✅ Step 4 — Grounded Answer"]
+    subgraph RESULT["✅ Step 5 — Grounded Answer"]
         AN([Answer with source citation\nOnly from chunks A, B, C])
     end
 
     PROMPT --> AN
 
-    subgraph NOMATCH["🟡 When Nothing Matches"]
-        NM[No chunks score above 0.6]
-        NM --> HO[LLM returns handoff message\nhandoffRequired: true]
-    end
-
     style QUERY   fill:#ede9ff,stroke:#6c63ff
-    style SEARCH  fill:#f0f9ff,stroke:#0369a1
+    style HYBRID  fill:#f0f9ff,stroke:#0369a1
+    style GATE    fill:#fef3c7,stroke:#d97706
     style STORE   fill:#e0f2fe,stroke:#0369a1
     style PROMPT  fill:#f8fafc,stroke:#94a3b8
     style RESULT  fill:#dcfce7,stroke:#16a34a
-    style NOMATCH fill:#fef3c7,stroke:#d97706
     style D4      fill:#fee2e2,stroke:#dc2626
-    style HO      fill:#fef3c7,stroke:#d97706
+    style SKIP    fill:#fef3c7,stroke:#d97706
 ```
 
 **The key rule — the LLM only sees the retrieved chunks, not your whole document library or its own training data.**
 
 | Situation | What happens |
 |---|---|
-| Question matches ingested content | Chunks retrieved, answer grounded in them |
-| Question partially matches | Partial chunks retrieved, answer notes what is missing |
-| Nothing scores above 0.6 | No chunks passed to LLM, handoff triggered |
-| Content not ingested at all | Same as above — handoff |
+| Question matches ingested content semantically | Vector search scores high, chunks retrieved |
+| Question uses exact terms / product codes / names | BM25 boosts those chunks up the fused ranking |
+| Both vector and keyword signals present | RRF combines both; best chunks surface regardless of which path found them |
+| Nothing scores above 0.6 (vector) | LLM skipped entirely, noContent response returned |
+| Content not ingested at all | Same as above |
 
 ---
 
@@ -423,12 +460,43 @@ classDiagram
         -SupportAssistant assistant
         -InputGuardrail inputGuardrail
         -OutputGuardrail outputGuardrail
+        -RetrievalService retrievalService
         +chat(ChatRequest) ChatResponse
+    }
+
+    class RetrievalService {
+        -DocumentIngestionService ingestionService
+        -EmbeddingModel embeddingModel
+        -BM25Index bm25Index
+        -ChatbotProperties props
+        +hybridSearch(question) List~RetrievedChunk~
+        +hybridSearchAsSegments(question) List~TextSegment~
+        +bestScore(question) double
+        +hasRelevantContent(question) boolean
+    }
+
+    class RetrievedChunk {
+        <<value object>>
+        +String text
+        +Metadata metadata
+        +double rrfScore
+        +double vectorScore
+    }
+
+    class BM25Index {
+        -List~DocEntry~ docs
+        -Map~String·Integer~ docFreq
+        -long totalTokens
+        +index(docId, text, metadata) void
+        +search(query, topK) List~SearchResult~
+        +clear() void
+        +size() int
     }
 
     class DocumentIngestionService {
         -InMemoryEmbeddingStore embeddingStore
         -EmbeddingModel embeddingModel
+        -BM25Index bm25Index
         -Path storePath
         +ingest(title, url, content) void
         +clearAll() void
@@ -477,15 +545,17 @@ classDiagram
         +boolean blocked
         +boolean handoffRequired
         +String reason
+        +double confidence
         +of()$ ChatResponse
         +blocked()$ ChatResponse
         +handoff()$ ChatResponse
+        +noContent()$ ChatResponse
     }
 
     class LangChain4jConfig {
         -ChatbotProperties props
         +embeddingStore() EmbeddingStore
-        +contentRetriever() ContentRetriever
+        +contentRetriever(RetrievalService) ContentRetriever
         +newMemory() MessageWindowChatMemory
     }
 
@@ -493,6 +563,7 @@ classDiagram
         +int topK = 5
         +double minScore = 0.6
         +int maxMessages = 20
+        +double bm25Weight = 0.5
     }
 
     class SampleDataLoader {
@@ -506,10 +577,16 @@ classDiagram
     ChatService --> InputGuardrail
     ChatService --> OutputGuardrail
     ChatService --> SupportAssistant
+    ChatService --> RetrievalService
+    RetrievalService --> BM25Index
+    RetrievalService --> DocumentIngestionService
+    RetrievalService ..> RetrievedChunk
     InputGuardrail ..> GuardrailResult
     OutputGuardrail ..> GuardrailResult
+    DocumentIngestionService --> BM25Index
     SampleDataLoader --> DocumentIngestionService
     LangChain4jConfig --> ChatbotProperties
+    LangChain4jConfig --> RetrievalService
 ```
 
 ---
@@ -523,7 +600,7 @@ src/
     │   ├── SupportChatbotApplication.java       ← Spring Boot entry point
     │   │
     │   ├── config/
-    │   │   ├── LangChain4jConfig.java            ← Wires EmbeddingStore, ContentRetriever, Memory
+    │   │   ├── LangChain4jConfig.java            ← Wires EmbeddingStore, hybrid ContentRetriever, Memory
     │   │   └── ChatbotProperties.java            ← Binds chatbot.* from application.properties
     │   │
     │   ├── controller/
@@ -537,12 +614,14 @@ src/
     │   │
     │   ├── model/
     │   │   ├── ChatRequest.java                  ← { sessionId, message }
-    │   │   └── ChatResponse.java                 ← { answer, blocked, handoffRequired, reason }
+    │   │   └── ChatResponse.java                 ← { answer, blocked, handoffRequired, reason, confidence }
     │   │
     │   └── service/
+    │       ├── BM25Index.java                    ← In-memory keyword index (TF·IDF·BM25 formula)
     │       ├── ChatService.java                  ← Orchestrates the full pipeline
+    │       ├── DocumentIngestionService.java     ← Split → Embed → Vector store + BM25 → Persist to disk
+    │       ├── RetrievalService.java             ← Hybrid search: vector + BM25 → RRF fusion → gate
     │       ├── SupportAssistant.java             ← @AiService — RAG + LLM + Memory
-    │       ├── DocumentIngestionService.java     ← Split → Embed → Store → Persist to disk
     │       └── SampleDataLoader.java             ← Loads 4 sample articles at startup
     │
     └── resources/
@@ -699,7 +778,8 @@ curl http://localhost:8083/api/health
 | `langchain4j.open-ai.chat-model.max-tokens` | — | `2048` | Max tokens per response |
 | `langchain4j.open-ai.embedding-model.model-name` | `OPEN_AI_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model for RAG |
 | `chatbot.top-k` | `CHATBOT_TOP_K` | `5` | How many chunks to retrieve per question |
-| `chatbot.min-score` | `CHATBOT_MIN_SCORE` | `0.6` | Minimum similarity to include a chunk |
+| `chatbot.min-score` | `CHATBOT_MIN_SCORE` | `0.6` | Minimum vector similarity to pass the LLM gate |
+| `chatbot.bm25-weight` | — | `0.5` | BM25 share in RRF fusion (0 = pure vector · 1 = pure BM25) |
 | `chatbot.max-messages` | `CHATBOT_MAX_MESSAGES` | `20` | Conversation memory window per session |
 | `chatbot.store-path` | `CHATBOT_STORE_PATH` | `./data/embedding-store.json` | Disk path for persisted vector store |
 

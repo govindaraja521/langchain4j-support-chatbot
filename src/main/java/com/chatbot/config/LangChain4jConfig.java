@@ -1,23 +1,24 @@
 package com.chatbot.config;
 
-import com.chatbot.service.DocumentIngestionService;
+import com.chatbot.service.RetrievalService;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.memory.chat.MessageWindowChatMemory;
-import dev.langchain4j.model.embedding.EmbeddingModel;
+import dev.langchain4j.rag.content.Content;
 import dev.langchain4j.rag.content.retriever.ContentRetriever;
-import dev.langchain4j.rag.content.retriever.EmbeddingStoreContentRetriever;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
 
+import java.util.List;
+
 /**
  * Wires up LangChain4j components.
  *
- * The ContentRetriever is built as a delegating wrapper so that when
- * DocumentIngestionService.clearAll() replaces the EmbeddingStore with a
- * fresh one, the retriever automatically queries the new store.
+ * ContentRetriever now delegates to RetrievalService.hybridSearch() so the LLM
+ * receives the same chunks that passed the hybrid (vector + BM25 + RRF) ranking,
+ * not a separate vector-only lookup.
  */
 @Configuration
 public class LangChain4jConfig {
@@ -34,22 +35,21 @@ public class LangChain4jConfig {
     }
 
     /**
-     * Delegating ContentRetriever — always reads the current store from
-     * DocumentIngestionService, so clearing and replacing the store is reflected
-     * immediately without restarting the app.
+     * Hybrid ContentRetriever — calls RetrievalService so both vector and BM25
+     * results are fused before the LLM sees them.
+     *
+     * @Lazy breaks the circular dependency:
+     *   RetrievalService → DocumentIngestionService → EmbeddingStore (bean)
+     *   LangChain4jConfig → RetrievalService
      */
     @Bean
-    public ContentRetriever contentRetriever(@Lazy DocumentIngestionService ingestionService,
-                                             EmbeddingModel embeddingModel) {
-        return queryEmbedding -> {
-            EmbeddingStoreContentRetriever delegate =
-                    EmbeddingStoreContentRetriever.builder()
-                            .embeddingStore(ingestionService.getEmbeddingStore())
-                            .embeddingModel(embeddingModel)
-                            .maxResults(props.getTopK())
-                            .minScore(props.getMinScore())
-                            .build();
-            return delegate.retrieve(queryEmbedding);
+    public ContentRetriever contentRetriever(@Lazy RetrievalService retrievalService) {
+        return query -> {
+            String question = query.text();
+            List<TextSegment> segments = retrievalService.hybridSearchAsSegments(question);
+            return segments.stream()
+                    .map(Content::from)
+                    .toList();
         };
     }
 

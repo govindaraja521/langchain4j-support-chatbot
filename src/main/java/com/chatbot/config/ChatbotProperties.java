@@ -3,28 +3,25 @@ package com.chatbot.config;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
-/**
- * Binds chatbot.* properties from application.properties.
- */
 @Component
 @ConfigurationProperties(prefix = "chatbot")
 public class ChatbotProperties {
 
-    /** Number of relevant chunks to retrieve from the vector store. */
-    private int topK = 5;
+    private int    topK        = 5;
+    private double minScore    = 0.6;
+    private int    maxMessages = 20;
+    /** Weight blended toward BM25 vs. vector in RRF merging (reserved for future tuning). */
+    private double bm25Weight  = 0.5;
 
-    /** Minimum similarity score (0-1) for a chunk to be used in the answer. */
-    private double minScore = 0.6;
+    public int getTopK()                    { return topK; }
+    public void setTopK(int topK)           { this.topK = topK; }
 
-    /** Sliding-window size for conversation memory (number of messages kept). */
-    private int maxMessages = 20;
+    public double getMinScore()             { return minScore; }
+    public void setMinScore(double minScore){ this.minScore = minScore; }
 
-    public int getTopK() { return topK; }
-    public void setTopK(int topK) { this.topK = topK; }
+    public int getMaxMessages()             { return maxMessages; }
+    public void setMaxMessages(int maxMessages){ this.maxMessages = maxMessages; }
 
-    public double getMinScore() { return minScore; }
-    public void setMinScore(double minScore) { this.minScore = minScore; }
-
-    public int getMaxMessages() { return maxMessages; }
-    public void setMaxMessages(int maxMessages) { this.maxMessages = maxMessages; }
+    public double getBm25Weight()           { return bm25Weight; }
+    public void setBm25Weight(double bm25Weight){ this.bm25Weight = bm25Weight; }
 }

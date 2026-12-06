@@ -34,7 +34,9 @@ public class ChatResponse {
     public static ChatResponse noContent(String sessionId) {
         ChatResponse r = new ChatResponse();
         r.sessionId       = sessionId;
-        r.answer          = "I don't have enough information in my knowledge base to answer that. Please ingest a relevant document first.";
+        r.answer          = "I couldn't find anything relevant to your question in my knowledge base. "
+                          + "If you think this is a topic I should know about, please check the spelling or "
+                          + "try rephrasing. For urgent issues, you can also contact our support team directly.";
         r.blocked         = false;
         r.handoffRequired = false;
         r.confidence      = 0.0;

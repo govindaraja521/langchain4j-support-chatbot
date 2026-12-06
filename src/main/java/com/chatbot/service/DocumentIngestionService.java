@@ -19,17 +19,19 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Ingests documents into the vector store.
+ * Ingests documents into the vector store and the BM25 index.
  *
- * The store is persisted to a JSON file on disk so ingested documents
+ * The vector store is persisted to a JSON file on disk so ingested documents
  * survive application restarts. On startup the store is loaded from that
  * file; on shutdown (and after every ingest) it is saved back.
  *
- * Flow:  raw text → split into chunks → embed → store → save to disk
+ * Flow:  raw text → split into chunks → embed → store (vector + BM25) → save to disk
  */
 @Service
 public class DocumentIngestionService {
@@ -38,16 +40,19 @@ public class DocumentIngestionService {
 
     private InMemoryEmbeddingStore<TextSegment> embeddingStore;
     private final EmbeddingModel embeddingModel;
-    private final AtomicInteger articleCount = new AtomicInteger(0);
-    private final Path storePath;
+    private final BM25Index      bm25Index;
+    private final AtomicInteger  articleCount = new AtomicInteger(0);
+    private final Path           storePath;
 
     public DocumentIngestionService(
             EmbeddingStore<TextSegment> embeddingStore,
             EmbeddingModel embeddingModel,
+            BM25Index bm25Index,
             @Value("${chatbot.store-path:./data/embedding-store.json}") String storePathStr) {
 
         this.embeddingModel = embeddingModel;
-        this.storePath = Paths.get(storePathStr).toAbsolutePath();
+        this.bm25Index      = bm25Index;
+        this.storePath      = Paths.get(storePathStr).toAbsolutePath();
 
         // Load persisted store from disk if it exists, otherwise use fresh store
         if (Files.exists(this.storePath)) {
@@ -66,20 +71,37 @@ public class DocumentIngestionService {
     }
 
     /**
-     * Ingest a plain-text article — split, embed, store, and persist to disk.
+     * Ingest a plain-text article — split, embed, store in vector+BM25, and persist to disk.
+     *
+     * Fix: metadata is built fresh for every chunk so the url is always
+     * exactly the one passed in — never inherited from a previous ingest session.
      */
     public void ingest(String title, String url, String content) {
         log.info("Ingesting article: '{}'", title);
 
-        Document document = Document.from(content, dev.langchain4j.data.document.Metadata.from("title", title).put("url", url));
-
+        // Split the raw document (no metadata on the Document itself — we set
+        // it explicitly on each TextSegment below to avoid bleed-over).
+        Document document = Document.from(content);
         DocumentSplitter splitter = DocumentSplitters.recursive(500, 50);
-        List<TextSegment> segments = splitter.split(document);
+        List<TextSegment> rawSegments = splitter.split(document);
+
+        // Build segments with clean, per-chunk metadata
+        List<TextSegment> segments = new ArrayList<>(rawSegments.size());
+        for (TextSegment seg : rawSegments) {
+            Metadata meta = Metadata.from("title", title).put("url", url);
+            segments.add(TextSegment.from(seg.text(), meta));
+        }
 
         List<Embedding> embeddings = embeddingModel.embedAll(segments).content();
         embeddingStore.addAll(embeddings, segments);
-        articleCount.incrementAndGet();
 
+        // Index each chunk in BM25 with its own UUID so it is independently retrievable
+        for (TextSegment seg : segments) {
+            String chunkId = UUID.randomUUID().toString();
+            bm25Index.index(chunkId, seg.text(), seg.metadata());
+        }
+
+        articleCount.incrementAndGet();
         log.info("Ingested {} chunks from '{}'", segments.size(), title);
         saveToDisk();
     }
@@ -87,6 +109,8 @@ public class DocumentIngestionService {
     /**
      * Ingest a PDF with page-count metadata stored on every chunk.
      * Estimates page number per chunk based on character position in the full text.
+     *
+     * Fix: same as ingest() — metadata is constructed fresh per segment.
      */
     public void ingestWithPageMetadata(String title, String url, String content, int totalPages) {
         log.info("Ingesting PDF '{}' with {} pages", title, totalPages);
@@ -94,40 +118,44 @@ public class DocumentIngestionService {
         int contentLength = content.length();
         DocumentSplitter splitter = DocumentSplitters.recursive(500, 50);
 
-        // Split the whole document first
-        Document document = Document.from(content,
-                dev.langchain4j.data.document.Metadata.from("title", title).put("url", url).put("totalPages", String.valueOf(totalPages)));
-        List<TextSegment> segments = splitter.split(document);
+        Document document = Document.from(content);
+        List<TextSegment> rawSegments = splitter.split(document);
 
-        // Estimate page number for each chunk by character offset
-        List<TextSegment> segmentsWithPage = new java.util.ArrayList<>();
+        // Build segments with clean, per-chunk metadata including estimated page
+        List<TextSegment> segments = new ArrayList<>(rawSegments.size());
         int charPos = 0;
-        for (TextSegment seg : segments) {
+        for (TextSegment seg : rawSegments) {
             int estimatedPage = Math.max(1,
                     (int) Math.ceil(((double) charPos / contentLength) * totalPages));
-            dev.langchain4j.data.document.Metadata meta =
-                    dev.langchain4j.data.document.Metadata.from("title", title)
-                            .put("url", url)
-                            .put("page", String.valueOf(estimatedPage))
-                            .put("totalPages", String.valueOf(totalPages));
-            segmentsWithPage.add(TextSegment.from(seg.text(), meta));
+            Metadata meta = Metadata.from("title", title)
+                    .put("url", url)
+                    .put("page", String.valueOf(estimatedPage))
+                    .put("totalPages", String.valueOf(totalPages));
+            segments.add(TextSegment.from(seg.text(), meta));
             charPos += seg.text().length();
         }
 
-        List<Embedding> embeddings = embeddingModel.embedAll(segmentsWithPage).content();
-        embeddingStore.addAll(embeddings, segmentsWithPage);
-        articleCount.incrementAndGet();
+        List<Embedding> embeddings = embeddingModel.embedAll(segments).content();
+        embeddingStore.addAll(embeddings, segments);
 
-        log.info("Ingested {} chunks from PDF '{}' ({} pages)", segmentsWithPage.size(), title, totalPages);
+        // Index each chunk in BM25
+        for (TextSegment seg : segments) {
+            String chunkId = UUID.randomUUID().toString();
+            bm25Index.index(chunkId, seg.text(), seg.metadata());
+        }
+
+        articleCount.incrementAndGet();
+        log.info("Ingested {} chunks from PDF '{}' ({} pages)", segments.size(), title, totalPages);
         saveToDisk();
     }
 
     /**
-     * Wipe the entire knowledge base and persist the empty state to disk.
+     * Wipe the entire knowledge base (vector store + BM25 index) and persist the empty state to disk.
      */
     public void clearAll() {
         log.info("Clearing knowledge base");
         this.embeddingStore = new InMemoryEmbeddingStore<>();
+        this.bm25Index.clear();
         this.articleCount.set(0);
         saveToDisk();
     }
