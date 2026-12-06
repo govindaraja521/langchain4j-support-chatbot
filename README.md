@@ -6,12 +6,14 @@
 
 ## What Is This?
 
-A **production skeleton for a document-grounded support chatbot**. You feed it documents (PDFs, text articles) — it answers questions strictly from those documents. It never uses general AI knowledge, never guesses, and never answers from sources you haven't provided.
+A **production skeleton for a document-grounded support chatbot**. You feed it documents (PDFs, URLs, text articles) — it answers questions strictly from those documents. It never uses general AI knowledge, never guesses, and never answers from sources you haven't provided.
 
 ```
-You upload a PDF  →  Text extracted  →  Stored in vector DB
-                                               ↓
-User asks a question  →  Relevant chunks retrieved  →  LLM answers from those chunks only
+You upload a PDF / paste a URL / paste text
+         ↓
+Text extracted → split into chunks → embedded → saved to disk
+         ↓
+User asks a question → relevant chunks retrieved → LLM answers from those chunks only
 ```
 
 ### Three core behaviours
@@ -61,7 +63,7 @@ flowchart TB
 
     subgraph API["⚙️ Spring Boot API — Port 8083"]
         C1[ChatController\nPOST /api/chat]
-        C2[DocumentController\nPOST /api/documents/ingest\nPOST /api/documents/upload]
+        C2[DocumentController\nPOST /api/documents/ingest\nPOST /api/documents/upload\nPOST /api/documents/ingest-url\nDELETE /api/documents/clear]
     end
 
     subgraph PIPELINE["🔄 Processing Pipeline"]
@@ -87,7 +89,7 @@ flowchart TB
 
     U1 --> UI
     T1 -->|POST /api/chat| C1
-    T2 -->|POST /api/documents/upload\nor /ingest| C2
+    T2 -->|POST /api/documents/upload\nPOST /api/documents/ingest\nPOST /api/documents/ingest-url\nDELETE /api/documents/clear| C2
 
     C1 --> P1
     C2 --> P2
@@ -119,18 +121,20 @@ flowchart TB
 
 ## 2. Document Ingestion Flow
 
-This is how your PDF or text gets turned into searchable knowledge.
+This is how your PDF, URL, or text gets turned into searchable knowledge.
 
 ```mermaid
 flowchart LR
-    subgraph INPUT["📥 Two Ways to Ingest"]
-        A1([📄 Upload PDF / DOC / TXT\nDrag & drop in UI])
-        A2([📝 Paste Text\nManual form in UI])
+    subgraph INPUT["📥 Three Ways to Ingest"]
+        A1([📄 Upload PDF / DOC / TXT\nDrag and drop in UI])
+        A2([🔗 Paste a URL\nServer fetches the page])
+        A3([📝 Paste Text\nManual form in UI])
     end
 
     subgraph EXTRACT["🔍 Text Extraction"]
-        B1[Apache Tika\nExtracts raw text\nfrom any file format]
-        B2[Raw text\nfrom paste]
+        B1[Apache Tika\nExtracts text from file]
+        B2[Java HttpClient\nFetches page content\nTika extracts text from HTML]
+        B3[Raw text from paste]
     end
 
     subgraph SPLIT["✂️ Chunking"]
@@ -138,38 +142,46 @@ flowchart LR
     end
 
     subgraph EMBED["🔢 Embedding"]
-        D[OpenAI\ntext-embedding-3-small\nConverts each chunk\nto a vector]
+        D[OpenAI\ntext-embedding-3-small\nConverts each chunk to a vector]
     end
 
     subgraph STORE["💾 Storage"]
-        E[(InMemoryEmbeddingStore\nStores vector + text\nfor each chunk)]
+        E[(InMemoryEmbeddingStore\nVectors + text in memory)]
+        F[📁 data/embedding-store.json\nPersisted to disk after every ingest\nLoaded back on app restart]
     end
 
     A1 --> B1
     A2 --> B2
+    A3 --> B3
     B1 --> C
     B2 --> C
+    B3 --> C
     C --> D
     D --> E
+    E --> F
 
-    style INPUT fill:#ede9ff,stroke:#6c63ff
+    style INPUT   fill:#ede9ff,stroke:#6c63ff
     style EXTRACT fill:#fef3c7,stroke:#d97706
-    style SPLIT fill:#f0f9ff,stroke:#0369a1
-    style EMBED fill:#dcfce7,stroke:#16a34a
-    style STORE fill:#e0f2fe,stroke:#0369a1
+    style SPLIT   fill:#f0f9ff,stroke:#0369a1
+    style EMBED   fill:#dcfce7,stroke:#16a34a
+    style STORE   fill:#e0f2fe,stroke:#0369a1
+    style F       fill:#dcfce7,stroke:#16a34a
 ```
 
-**What happens to a PDF step by step:**
+**What happens step by step:**
 
-| Step | What happens | Technology |
-|---|---|---|
-| Upload | Browser sends file as multipart/form-data | `POST /api/documents/upload` |
-| Extract | All text pulled out of the PDF | Apache Tika |
-| Split | Text cut into ~500-token overlapping chunks | LangChain4j `DocumentSplitters` |
-| Embed | Each chunk converted to a 1536-dim vector | OpenAI `text-embedding-3-small` |
-| Store | Vector + text chunk saved together | `InMemoryEmbeddingStore` |
+| Step | PDF Upload | URL Fetch | Text Paste |
+|---|---|---|---|
+| Input | Multipart file | Public URL string | Plain text |
+| Extraction | Apache Tika reads file bytes | HttpClient fetches page, Tika strips HTML | Used as-is |
+| Split | 500-token chunks, 50 overlap | Same | Same |
+| Embed | OpenAI `text-embedding-3-small` | Same | Same |
+| Store | In-memory + saved to disk | Same | Same |
+| Survives restart? | ✅ Yes — loaded from disk | ✅ Yes | ✅ Yes |
 
 > ⚠️ **Scanned PDFs** (photos saved as PDF) contain no selectable text — Tika cannot extract from them. Only digital/text-based PDFs work.
+>
+> ⚠️ **JavaScript-rendered pages** (SPAs, paywalled Substack posts) may return limited content — the server fetches raw HTML only, not JS-rendered output.
 
 ---
 
@@ -367,24 +379,23 @@ flowchart TD
 flowchart LR
     subgraph CAN["✅ Bot CAN Answer"]
         C1([Questions about\nyour uploaded PDFs])
-        C2([Questions about\npasted text articles])
-        C3([4 built-in sample articles\nPassword · Billing\nCancellation · Support hours])
-        C4([Follow-up questions\nusing session memory])
+        C2([Questions about\nfetched URL pages])
+        C3([Questions about\npasted text articles])
+        C4([4 built-in sample articles\nPassword · Billing\nCancellation · Support hours])
+        C5([Follow-up questions\nusing session memory])
     end
 
     subgraph CANNOT["❌ Bot CANNOT Answer"]
-        N1([Questions where content\nis not in any document\n→ Handoff])
-        N2([General knowledge questions\nit uses no AI training data])
+        N1([Content not in any ingested document\n→ Handoff triggered])
+        N2([General knowledge\nno AI training data used])
         N3([Scanned image PDFs\nno text to extract])
-        N4([Live URLs / web pages\nnot fetched automatically])
+        N4([JS-rendered pages behind login\nserver fetch gets empty HTML])
         N5([Blocked topics\nlottery · casino · gambling])
     end
 
-    style CAN fill:#dcfce7,stroke:#16a34a
+    style CAN    fill:#dcfce7,stroke:#16a34a
     style CANNOT fill:#fee2e2,stroke:#dc2626
 ```
-
-**The golden rule:** The bot's knowledge = exactly what you've ingested. Nothing more, nothing less.
 
 ---
 
@@ -401,8 +412,11 @@ classDiagram
 
     class DocumentController {
         -Tika tika
+        -HttpClient httpClient
         +ingest(Map) ResponseEntity~Map~
         +upload(MultipartFile, title, url) ResponseEntity~Map~
+        +ingestUrl(Map) ResponseEntity~Map~
+        +clear() ResponseEntity~Map~
     }
 
     class ChatService {
@@ -413,9 +427,13 @@ classDiagram
     }
 
     class DocumentIngestionService {
-        -EmbeddingStore embeddingStore
+        -InMemoryEmbeddingStore embeddingStore
         -EmbeddingModel embeddingModel
+        -Path storePath
         +ingest(title, url, content) void
+        +clearAll() void
+        +getEmbeddingStore() EmbeddingStore
+        +saveToDisk() void
     }
 
     class SupportAssistant {
@@ -510,7 +528,7 @@ src/
     │   │
     │   ├── controller/
     │   │   ├── ChatController.java               ← POST /api/chat · GET /api/health
-    │   │   └── DocumentController.java           ← POST /api/documents/ingest · /upload
+    │   │   └── DocumentController.java           ← POST /ingest · /upload · /ingest-url · DELETE /clear
     │   │
     │   ├── guardrails/
     │   │   ├── GuardrailResult.java              ← PASS / WARN / BLOCK / HANDOFF value object
@@ -524,14 +542,17 @@ src/
     │   └── service/
     │       ├── ChatService.java                  ← Orchestrates the full pipeline
     │       ├── SupportAssistant.java             ← @AiService — RAG + LLM + Memory
-    │       ├── DocumentIngestionService.java     ← Split → Embed → Store
+    │       ├── DocumentIngestionService.java     ← Split → Embed → Store → Persist to disk
     │       └── SampleDataLoader.java             ← Loads 4 sample articles at startup
     │
     └── resources/
-        ├── application.properties                ← Port, OpenAI keys, chatbot tuning
+        ├── application.properties                ← Port, OpenAI keys, chatbot tuning, store path
         ├── static/
-        │   └── index.html                        ← NexaChat AI chat UI (Chat + Ingest tabs)
+        │   └── index.html                        ← NexaChat AI — Chat tab + Ingest tab (PDF/URL/Text)
         └── documents/                            ← Optional static article files
+
+data/
+└── embedding-store.json                          ← Persisted vector store (auto-created, gitignored)
 ```
 
 ---
@@ -595,11 +616,29 @@ curl -X POST http://localhost:8083/api/documents/upload \
 { "status": "ingested", "title": "Rent Receipt Jan 2024", "characters": "3421" }
 ```
 
+### POST `/api/documents/ingest-url` — fetch and ingest a public URL
+```bash
+curl -X POST http://localhost:8083/api/documents/ingest-url \
+  -H "Content-Type: application/json" \
+  -d '{ "url": "https://your-domain.com/article", "title": "My Article" }'
+
+# Response
+{ "status": "ingested", "title": "My Article", "url": "https://...", "characters": "12500" }
+```
+
 ### POST `/api/documents/ingest` — plain text
 ```bash
 curl -X POST http://localhost:8083/api/documents/ingest \
   -H "Content-Type: application/json" \
   -d '{ "title": "Shipping Policy", "url": "https://example.com/shipping", "content": "We ship to all 50 states..." }'
+```
+
+### DELETE `/api/documents/clear` — wipe all ingested documents
+```bash
+curl -X DELETE http://localhost:8083/api/documents/clear
+
+# Response
+{ "status": "cleared", "message": "All ingested documents removed." }
 ```
 
 ### GET `/api/health`
@@ -623,19 +662,19 @@ curl http://localhost:8083/api/health
 │  Response Types     │   ║   Supports PDF · DOC · DOCX · TXT        ║         │
 │  🟣 Answer          │   ╚══════════════════════════════════════════╝         │
 │  🔴 Blocked         │                                                        │
-│  🟡 Handoff         │   ──────────── or paste text manually ────────────     │
+│  🟡 Handoff         │   ──────────── or fetch from a URL ─────────────       │
 │                     │                                                        │
-│  Quick Tests        │   Title  [________________________]                    │
-│  🔑 Password reset  │   URL    [________________________]                    │
-│  🌤 Off-topic test  │   Content[                        ]                    │
-│  🛡 Injection test  │          [                        ]                    │
-│  ❌ Cancellation    │                                                        │
-│                     │   [ ⬆ Upload & Ingest PDF ]  [ Ingest Article ]        │
-│  Knowledge Base     │                                                        │
-│  ● Rent Receipt     ├──────────────────────────────────────────────────────┤
-│  ● Lease Agreement  │  Knowledge Base — 2 articles                           │
-│                     │  📄 Rent Receipt Jan 2024          09:32 AM            │
-│  [ Clear Chat ]     │  📄 Lease Agreement 2024           09:35 AM            │
+│  Quick Tests        │   🔗 [ https://your-domain.com/article    ]            │
+│  🔑 Password reset  │   Title [ My Article                      ]            │
+│  🌤 Off-topic test  │   [ 🌐 Fetch & Ingest URL ]                            │
+│  🛡 Injection test  │                                                        │
+│  ❌ Cancellation    │   ──────────── or paste text manually ───────────      │
+│                     │                                                        │
+│  Knowledge Base     │   Title / URL / Content fields                         │
+│  ● System Design    │   [ Ingest Article ]                                   │
+│  ● Rent Receipt     │                                                        │
+│                     ├──────────────────────────────────────────────────────┤
+│  [ Clear Chat ]     │  Knowledge Base — 2 articles     [ 🗑 Clear All ]      │
 └─────────────────────┴──────────────────────────────────────────────────────┘
 ```
 
@@ -662,6 +701,7 @@ curl http://localhost:8083/api/health
 | `chatbot.top-k` | `CHATBOT_TOP_K` | `5` | How many chunks to retrieve per question |
 | `chatbot.min-score` | `CHATBOT_MIN_SCORE` | `0.6` | Minimum similarity to include a chunk |
 | `chatbot.max-messages` | `CHATBOT_MAX_MESSAGES` | `20` | Conversation memory window per session |
+| `chatbot.store-path` | `CHATBOT_STORE_PATH` | `./data/embedding-store.json` | Disk path for persisted vector store |
 
 ---
 
@@ -704,8 +744,8 @@ public EmbeddingStore<TextSegment> embeddingStore(DataSource ds) {
 | New injection patterns | `InputGuardrail.INJECTION_PATTERNS` |
 | Trigger handoff on more phrases | `OutputGuardrail.LOW_CONFIDENCE_PHRASES` |
 | Real human handoff (Zendesk / Slack) | `ChatService` — after `outputResult.isHandoff()` |
-| Persistent vector store | Swap `InMemoryEmbeddingStore` in `LangChain4jConfig` |
+| Swap to persistent vector DB | Replace `InMemoryEmbeddingStore` in `LangChain4jConfig` with Chroma / Qdrant / pgvector |
 | OCR for scanned PDFs | Add Tesseract before Tika in `DocumentController.upload()` |
-| URL scraping (fetch a web page) | Add HTTP client in `DocumentController`, pass text to `ingest()` |
+| JS-rendered pages (Playwright/Selenium) | Replace `HttpClient` fetch in `DocumentController.ingestUrl()` |
 | Auth / API key protection | Add Spring Security filter before `ChatController` |
 | Persistent session memory | Replace `MessageWindowChatMemory` with Redis-backed memory |
