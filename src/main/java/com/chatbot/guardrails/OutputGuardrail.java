@@ -25,8 +25,9 @@ public class OutputGuardrail {
     private static final Pattern SSN         = Pattern.compile("\\b\\d{3}-\\d{2}-\\d{4}\\b");
 
     private static final List<String> LOW_CONFIDENCE_PHRASES = List.of(
-            "i'm not sure", "i think", "probably", "i believe", "maybe",
-            "i don't know", "i cannot guarantee", "i'm unsure"
+            "i'm not sure – let me connect you with a human agent",
+            "i cannot guarantee",
+            "i don't know and cannot find"
     );
 
     // Add your competitor names here

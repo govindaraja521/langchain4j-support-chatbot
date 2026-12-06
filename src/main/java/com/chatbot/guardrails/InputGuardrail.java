@@ -21,10 +21,11 @@ public class InputGuardrail {
 
     private static final Logger log = LoggerFactory.getLogger(InputGuardrail.class);
 
-    // ── Off-topic keywords (expand based on your help-center domain) ──────────
+    // ── Off-topic keywords (things clearly unrelated to any document) ─────
     private static final List<String> OFF_TOPIC_PATTERNS = List.of(
-            "stock price", "weather", "recipe", "sport", "movie", "game",
-            "cryptocurrency", "bitcoin", "lottery", "casino"
+            "stock price", "weather forecast", "sports score",
+            "movie review", "cryptocurrency price", "bitcoin price",
+            "lottery", "casino", "gambling"
     );
 
     // ── Prompt injection / jailbreak patterns ─────────────────────────────────
