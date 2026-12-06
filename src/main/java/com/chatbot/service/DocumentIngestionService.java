@@ -71,7 +71,7 @@ public class DocumentIngestionService {
     public void ingest(String title, String url, String content) {
         log.info("Ingesting article: '{}'", title);
 
-        Document document = Document.from(content, Metadata.from("title", title).put("url", url));
+        Document document = Document.from(content, dev.langchain4j.data.document.Metadata.from("title", title).put("url", url));
 
         DocumentSplitter splitter = DocumentSplitters.recursive(500, 50);
         List<TextSegment> segments = splitter.split(document);
@@ -81,6 +81,44 @@ public class DocumentIngestionService {
         articleCount.incrementAndGet();
 
         log.info("Ingested {} chunks from '{}'", segments.size(), title);
+        saveToDisk();
+    }
+
+    /**
+     * Ingest a PDF with page-count metadata stored on every chunk.
+     * Estimates page number per chunk based on character position in the full text.
+     */
+    public void ingestWithPageMetadata(String title, String url, String content, int totalPages) {
+        log.info("Ingesting PDF '{}' with {} pages", title, totalPages);
+
+        int contentLength = content.length();
+        DocumentSplitter splitter = DocumentSplitters.recursive(500, 50);
+
+        // Split the whole document first
+        Document document = Document.from(content,
+                dev.langchain4j.data.document.Metadata.from("title", title).put("url", url).put("totalPages", String.valueOf(totalPages)));
+        List<TextSegment> segments = splitter.split(document);
+
+        // Estimate page number for each chunk by character offset
+        List<TextSegment> segmentsWithPage = new java.util.ArrayList<>();
+        int charPos = 0;
+        for (TextSegment seg : segments) {
+            int estimatedPage = Math.max(1,
+                    (int) Math.ceil(((double) charPos / contentLength) * totalPages));
+            dev.langchain4j.data.document.Metadata meta =
+                    dev.langchain4j.data.document.Metadata.from("title", title)
+                            .put("url", url)
+                            .put("page", String.valueOf(estimatedPage))
+                            .put("totalPages", String.valueOf(totalPages));
+            segmentsWithPage.add(TextSegment.from(seg.text(), meta));
+            charPos += seg.text().length();
+        }
+
+        List<Embedding> embeddings = embeddingModel.embedAll(segmentsWithPage).content();
+        embeddingStore.addAll(embeddings, segmentsWithPage);
+        articleCount.incrementAndGet();
+
+        log.info("Ingested {} chunks from PDF '{}' ({} pages)", segmentsWithPage.size(), title, totalPages);
         saveToDisk();
     }
 

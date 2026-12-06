@@ -936,17 +936,30 @@
     } else if (data.handoffRequired) {
       bubbleClass = 'handoff-bubble';
       badge = `<span class="status-badge badge-handoff">Handoff</span>`;
+    } else if (data.confidence !== undefined && data.confidence === 0.0) {
+      bubbleClass = 'blocked-bubble';
+      badge = `<span class="status-badge badge-blocked">No Content</span>`;
     } else {
       badge = `<span class="status-badge badge-normal">Answer</span>`;
     }
+
+    // Confidence pill
+    let confidencePill = '';
+    if (data.confidence !== undefined && data.confidence > 0) {
+      const pct   = Math.round(data.confidence * 100);
+      const color = pct >= 80 ? '#16a34a' : pct >= 60 ? '#d97706' : '#dc2626';
+      const bg    = pct >= 80 ? '#dcfce7' : pct >= 60 ? '#fef3c7' : '#fee2e2';
+      confidencePill = `<span style="font-size:10px;font-weight:600;padding:2px 7px;border-radius:20px;background:${bg};color:${color};margin-left:4px">${pct}% match</span>`;
+    }
+
     const reasonNote = (data.blocked && data.reason)
       ? `<div style="font-size:11px;margin-top:6px;opacity:.75">Reason: ${escapeHtml(data.reason)}</div>` : '';
     addToChat(`
       <div class="msg-row">
-        <div class="msg-avatar bot">N</div>
+        <div class="msg-avatar bot">A</div>
         <div class="msg-content">
           <div class="bubble ${bubbleClass}">${escapeHtml(data.answer || '')}${reasonNote}</div>
-          <div class="msg-meta">${badge} ${now()}</div>
+          <div class="msg-meta">${badge}${confidencePill} ${now()}</div>
         </div>
       </div>`);
   }

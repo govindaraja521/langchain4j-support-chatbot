@@ -2,11 +2,16 @@ package com.chatbot.controller;
 
 import com.chatbot.service.DocumentIngestionService;
 import org.apache.tika.Tika;
+import org.apache.tika.metadata.Metadata;
+import org.apache.tika.parser.AutoDetectParser;
+import org.apache.tika.parser.ParseContext;
+import org.apache.tika.sax.ToXMLContentHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
+import org.xml.sax.ContentHandler;
 
 import java.io.InputStream;
 import java.net.URI;
@@ -19,10 +24,10 @@ import java.util.Map;
 /**
  * REST endpoints for ingesting documents into the vector store.
  *
- * POST /api/documents/ingest      – plain text content
- * POST /api/documents/upload      – PDF / DOC / TXT file upload (Tika extraction)
- * POST /api/documents/ingest-url  – fetch a public URL and ingest its content
- * DELETE /api/documents/clear     – wipe all ingested documents
+ * POST   /api/documents/ingest      – plain text content
+ * POST   /api/documents/upload      – PDF / DOC / TXT file upload (Tika extraction)
+ * POST   /api/documents/ingest-url  – fetch a public URL and ingest its content
+ * DELETE /api/documents/clear       – wipe all ingested documents
  */
 @RestController
 @RequestMapping("/api/documents")
@@ -57,14 +62,14 @@ public class DocumentController {
 
         ingestionService.ingest(title, url, content);
         return ResponseEntity.ok(Map.of(
-                "status", "ingested",
-                "title",  title,
+                "status",     "ingested",
+                "title",      title,
                 "characters", String.valueOf(content.length())
         ));
     }
 
     /**
-     * Upload a file (PDF, DOC, DOCX, TXT), extract text via Apache Tika, and ingest.
+     * Upload a file (PDF, DOC, DOCX, TXT), extract text with page metadata via Tika, and ingest.
      */
     @PostMapping("/upload")
     public ResponseEntity<Map<String, String>> upload(
@@ -84,9 +89,20 @@ public class DocumentController {
             }
         }
 
+        // Extract text with page-aware metadata using Tika
         String extractedText;
+        int pageCount = 1;
         try (InputStream is = file.getInputStream()) {
-            extractedText = tika.parseToString(is);
+            Metadata metadata = new Metadata();
+            metadata.set(Metadata.CONTENT_TYPE, "application/pdf");
+            extractedText = tika.parseToString(is, metadata);
+
+            // Try to get page count from metadata
+            String pages = metadata.get("xmpTPg:NPages");
+            if (pages == null) pages = metadata.get("meta:page-count");
+            if (pages != null) {
+                try { pageCount = Integer.parseInt(pages); } catch (NumberFormatException ignored) {}
+            }
         } catch (Exception e) {
             return ResponseEntity.internalServerError()
                     .body(Map.of("error", "Failed to extract text: " + e.getMessage()));
@@ -97,22 +113,18 @@ public class DocumentController {
                     .body(Map.of("error", "No text extracted. Make sure it is a digital PDF, not a scanned image."));
         }
 
-        ingestionService.ingest(title, url, extractedText);
+        ingestionService.ingestWithPageMetadata(title, url, extractedText, pageCount);
+
         return ResponseEntity.ok(Map.of(
                 "status",     "ingested",
                 "title",      title,
-                "characters", String.valueOf(extractedText.length())
+                "characters", String.valueOf(extractedText.length()),
+                "pages",      String.valueOf(pageCount)
         ));
     }
 
     /**
      * Fetch a public URL, extract its text content via Tika, and ingest it.
-     *
-     * Request body:
-     * {
-     *   "url":   "https://blog.algomaster.io/p/30-system-design-concepts",
-     *   "title": "30 System Design Concepts"   (optional — defaults to URL)
-     * }
      */
     @PostMapping("/ingest-url")
     public ResponseEntity<Map<String, String>> ingestUrl(@RequestBody Map<String, String> body) {
@@ -128,19 +140,16 @@ public class DocumentController {
             url = "https://" + url;
         }
 
-        if (title.isBlank()) {
-            title = url;
-        }
+        if (title.isBlank()) title = url;
 
         log.info("Fetching URL for ingestion: {}", url);
 
-        // Fetch the page
         String rawHtml;
         try {
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(url))
                     .timeout(Duration.ofSeconds(15))
-                    .header("User-Agent", "Mozilla/5.0 (compatible; NexaChatBot/1.0)")
+                    .header("User-Agent", "Mozilla/5.0 (compatible; AurumAI/1.0)")
                     .GET()
                     .build();
 
@@ -152,11 +161,9 @@ public class DocumentController {
                         .body(Map.of("error", "URL returned HTTP " + response.statusCode()));
             }
 
-            // Extract text from HTML using Tika
-            try (InputStream body2 = response.body()) {
-                rawHtml = tika.parseToString(body2);
+            try (InputStream bodyStream = response.body()) {
+                rawHtml = tika.parseToString(bodyStream);
             }
-
         } catch (Exception e) {
             log.error("Failed to fetch URL: {}", url, e);
             return ResponseEntity.internalServerError()
@@ -168,12 +175,10 @@ public class DocumentController {
                     .body(Map.of("error", "No text could be extracted from the URL."));
         }
 
-        // Clean up excessive whitespace from HTML extraction
         String cleanText = rawHtml.replaceAll("\\s{3,}", "\n\n").trim();
-
         ingestionService.ingest(title, url, cleanText);
 
-        log.info("Successfully ingested URL '{}' — {} characters", url, cleanText.length());
+        log.info("Ingested URL '{}' — {} characters", url, cleanText.length());
         return ResponseEntity.ok(Map.of(
                 "status",     "ingested",
                 "title",      title,
