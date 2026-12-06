@@ -338,6 +338,41 @@
 
     .input-hint { font-size: 11px; color: var(--text-muted); margin-top: 8px; text-align: center; }
 
+    /* ── Upload zone ──────────────────────────────────────────────────── */
+    .upload-section { display: flex; flex-direction: column; }
+
+    .upload-zone {
+      border: 2px dashed var(--border);
+      border-radius: var(--radius-lg);
+      padding: 32px 24px;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color .2s, background .2s;
+      background: var(--bg);
+      display: flex; flex-direction: column; align-items: center; gap: 8px;
+    }
+    .upload-zone:hover      { border-color: var(--accent); background: var(--accent-light); }
+    .upload-zone.drag-over  { border-color: var(--accent); background: var(--accent-light); transform: scale(1.01); }
+    .upload-zone.has-file   { border-color: var(--success-text); background: var(--success); border-style: solid; }
+
+    .upload-icon { margin-bottom: 4px; }
+    .upload-text { font-size: 14px; color: var(--text-primary); font-weight: 500; }
+    .upload-hint { font-size: 12px; color: var(--text-muted); }
+    .upload-file-name {
+      font-size: 13px; font-weight: 600; color: var(--success-text);
+      background: white; padding: 6px 14px; border-radius: 20px;
+      border: 1px solid var(--success-border); margin-top: 4px;
+      display: flex; align-items: center; gap: 6px;
+    }
+
+    .divider {
+      display: flex; align-items: center; gap: 12px;
+      margin: 8px 0; color: var(--text-muted); font-size: 12px;
+    }
+    .divider::before, .divider::after {
+      content: ''; flex: 1; height: 1px; background: var(--border);
+    }
+
     /* ── Ingest panel ─────────────────────────────────────────────────── */
     .ingest-panel {
       flex: 1; overflow-y: auto; padding: 32px;
@@ -630,8 +665,49 @@
 
         <div class="ingest-header">
           <h2>📄 Ingest Document</h2>
-          <p>Add a help-center article to the knowledge base. The bot will be able to answer questions from it immediately after ingestion.</p>
+          <p>Upload a PDF directly, or paste article text below. The bot answers questions from whatever you ingest.</p>
         </div>
+
+        <!-- ── PDF Upload zone ─────────────────────────────────────── -->
+        <div class="upload-section">
+          <div class="upload-zone" id="uploadZone"
+               onclick="document.getElementById('pdfFileInput').click()"
+               ondragover="onDragOver(event)"
+               ondragleave="onDragLeave(event)"
+               ondrop="onDrop(event)">
+            <input type="file" id="pdfFileInput" accept=".pdf,.doc,.docx,.txt" style="display:none" onchange="onFileSelected(event)" />
+            <div class="upload-icon" id="uploadIcon">
+              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#6c63ff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <div class="upload-text">
+              <strong>Drop your PDF here</strong> or click to browse
+            </div>
+            <div class="upload-hint">Supports PDF, DOC, DOCX, TXT · Text is extracted automatically</div>
+            <div class="upload-file-name" id="uploadFileName" style="display:none"></div>
+          </div>
+
+          <div style="display:flex;gap:10px;align-items:center;margin-top:10px">
+            <div class="form-group" style="flex:1">
+              <label class="form-label">Title <span style="color:#9ca3af;font-weight:400;text-transform:none;font-size:11px">(optional — defaults to filename)</span></label>
+              <input id="uploadTitle" class="form-input" type="text" placeholder="e.g. Rent Receipt 2024" />
+            </div>
+          </div>
+
+          <button class="ingest-btn" id="uploadBtn" onclick="uploadPdf()" style="margin-top:12px" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+            Upload &amp; Ingest PDF
+          </button>
+        </div>
+
+        <div class="divider"><span>or paste text manually</span></div>
 
         <!-- Quick templates -->
         <div>
@@ -861,7 +937,97 @@
     c.scrollTop = c.scrollHeight;
   }
 
-  // ── Ingest document ──────────────────────────────────────────────────
+  // ── PDF Upload ───────────────────────────────────────────────────────
+  let selectedFile = null;
+
+  function onDragOver(e) {
+    e.preventDefault();
+    document.getElementById('uploadZone').classList.add('drag-over');
+  }
+
+  function onDragLeave(e) {
+    document.getElementById('uploadZone').classList.remove('drag-over');
+  }
+
+  function onDrop(e) {
+    e.preventDefault();
+    document.getElementById('uploadZone').classList.remove('drag-over');
+    const file = e.dataTransfer.files[0];
+    if (file) setSelectedFile(file);
+  }
+
+  function onFileSelected(e) {
+    const file = e.target.files[0];
+    if (file) setSelectedFile(file);
+  }
+
+  function setSelectedFile(file) {
+    selectedFile = file;
+    const zone     = document.getElementById('uploadZone');
+    const nameEl   = document.getElementById('uploadFileName');
+    const uploadBtn = document.getElementById('uploadBtn');
+
+    zone.classList.add('has-file');
+    nameEl.style.display = 'flex';
+    nameEl.innerHTML = `📄 ${escapeHtml(file.name)} <span style="color:var(--text-muted);font-weight:400">(${(file.size/1024).toFixed(1)} KB)</span>`;
+    uploadBtn.disabled = false;
+
+    // Auto-fill title from filename
+    const titleInput = document.getElementById('uploadTitle');
+    if (!titleInput.value) {
+      titleInput.value = file.name.replace(/\.[^/.]+$/, '');
+    }
+  }
+
+  async function uploadPdf() {
+    if (!selectedFile) return;
+
+    const title  = document.getElementById('uploadTitle').value.trim();
+    const btn    = document.getElementById('uploadBtn');
+
+    btn.disabled = true;
+    btn.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="animation:spin 1s linear infinite"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-.06-5"/></svg> Extracting &amp; Ingesting…`;
+
+    const formData = new FormData();
+    formData.append('file', selectedFile);
+    if (title) formData.append('title', title);
+
+    try {
+      const res = await fetch('/api/documents/upload', {
+        method: 'POST',
+        body: formData
+      });
+
+      const data = await res.json();
+
+      if (!res.ok) {
+        showToast('error', `⚠️ ${data.error || 'Upload failed'}`);
+        return;
+      }
+
+      const articleTitle = data.title || selectedFile.name;
+      const chars = data.characters ? ` · ${Number(data.characters).toLocaleString()} characters extracted` : '';
+      ingestedArticles.push({ title: articleTitle, url: '', time: now() });
+      renderArticles();
+
+      // Reset upload zone
+      selectedFile = null;
+      document.getElementById('pdfFileInput').value = '';
+      document.getElementById('uploadTitle').value  = '';
+      document.getElementById('uploadFileName').style.display = 'none';
+      document.getElementById('uploadZone').classList.remove('has-file');
+
+      showToast('success', `✅ "${articleTitle}" ingested${chars}`);
+
+    } catch (err) {
+      showToast('error', `⚠️ Upload failed: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg> Upload &amp; Ingest PDF`;
+    }
+  }
+
+  // ── Ingest document (text form) ──────────────────────────────────────
   let ingestedArticles = [];
 
   document.getElementById('ingestContent').addEventListener('input', function () {
