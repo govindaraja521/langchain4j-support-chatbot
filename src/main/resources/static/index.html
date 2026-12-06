@@ -448,6 +448,15 @@
     .ingested-section { display: flex; flex-direction: column; gap: 12px; }
     .ingested-section h3 { font-size: 13px; font-weight: 600; color: var(--text-primary); }
 
+    .clear-kb-btn {
+      display: flex; align-items: center; gap: 5px;
+      padding: 6px 12px; border-radius: var(--radius-sm);
+      border: 1px solid var(--blocked-border); background: var(--blocked);
+      color: var(--blocked-text); font-size: 12px; font-weight: 600;
+      cursor: pointer; font-family: inherit; transition: all .15s;
+    }
+    .clear-kb-btn:hover { background: #fecaca; }
+
     .article-cards { display: flex; flex-direction: column; gap: 8px; }
 
     .article-card {
@@ -752,7 +761,16 @@
 
         <!-- Ingested articles -->
         <div class="ingested-section">
-          <h3>Knowledge Base — <span id="articleCountLabel">0 articles</span></h3>
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
+            <h3 style="margin:0">Knowledge Base — <span id="articleCountLabel">0 articles</span></h3>
+            <button class="clear-kb-btn" id="clearKbBtn" onclick="clearKnowledgeBase()" title="Remove all ingested documents">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/>
+                <path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4h6v2"/>
+              </svg>
+              Clear All
+            </button>
+          </div>
           <div class="article-cards" id="articleCards">
             <div class="empty-state">
               <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -1024,6 +1042,21 @@
     } finally {
       btn.disabled = false;
       btn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg> Upload &amp; Ingest PDF`;
+    }
+  }
+
+  // ── Clear knowledge base ─────────────────────────────────────────────
+  async function clearKnowledgeBase() {
+    if (!confirm('This will remove ALL ingested documents from the knowledge base. Are you sure?')) return;
+
+    try {
+      const res = await fetch('/api/documents/clear', { method: 'DELETE' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      ingestedArticles = [];
+      renderArticles();
+      showToast('success', '🗑️ Knowledge base cleared — all documents removed.');
+    } catch (err) {
+      showToast('error', `⚠️ Failed to clear: ${err.message}`);
     }
   }
 

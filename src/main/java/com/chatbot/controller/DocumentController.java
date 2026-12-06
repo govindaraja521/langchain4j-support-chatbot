@@ -92,4 +92,14 @@ public class DocumentController {
                 "characters", String.valueOf(extractedText.length())
         ));
     }
+
+    /**
+     * Clear the entire knowledge base — wipes all ingested documents from the vector store.
+     * DELETE /api/documents/clear
+     */
+    @DeleteMapping("/clear")
+    public ResponseEntity<Map<String, String>> clear() {
+        ingestionService.clearAll();
+        return ResponseEntity.ok(Map.of("status", "cleared", "message", "All ingested documents removed."));
+    }
 }
