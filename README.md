@@ -6,6 +6,33 @@ A production-ready skeleton for a support chatbot that answers only from your he
 
 ---
 
+## What Is This?
+
+This repo is a **production skeleton for a customer support chatbot** — something you'd build before wiring it into a real product like Zendesk, Intercom, or your own support portal.
+
+**The core idea in one sentence:** A user asks a support question → the bot answers *only* from your help-center articles → unsafe or off-topic questions are blocked before they ever reach the AI → low-confidence answers are flagged for a human agent instead of guessing.
+
+### Three things it demonstrates
+
+**1. RAG (Retrieval-Augmented Generation)**
+Instead of letting the LLM answer from general knowledge (which leads to hallucinations), it first searches your article database for relevant content, then passes only those chunks to the LLM. The answer is always grounded in something you wrote.
+
+**2. Guardrails on both sides of the LLM**
+- *Before* the LLM — blocks prompt injections, jailbreaks, and off-topic questions (weather, crypto, sports)
+- *After* the LLM — catches PII leaking out, detects when the LLM is uncertain, and flags competitor mentions
+
+**3. Human handoff**
+When the LLM isn't confident (uses phrases like "I'm not sure" or "probably"), it doesn't guess — it returns a `handoffRequired: true` flag so your system can route the user to a real agent.
+
+### What it is NOT
+- Not a finished product — there's no real ticket system, no auth, no persistent database (the vector store is in-memory and resets on restart)
+- Not a general-purpose chatbot — it's intentionally constrained to answer only from the articles you feed it
+
+### Who it's for
+A developer who wants to understand how to build a safe, grounded support bot with LangChain4j and Spring Boot — and use it as a starting point to plug in a real vector DB, a real handoff integration (Zendesk/Slack), and a real article source.
+
+---
+
 ## Table of Contents
 
 1. [Purpose](#purpose)
