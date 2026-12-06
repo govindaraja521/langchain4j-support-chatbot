@@ -716,6 +716,34 @@
           </button>
         </div>
 
+        <div class="divider"><span>or fetch from a URL</span></div>
+
+        <!-- ── URL Ingest ──────────────────────────────────────────── -->
+        <div class="ingest-form" style="background:var(--white)">
+          <div style="display:flex;gap:12px;align-items:flex-start">
+            <div class="form-group" style="flex:1">
+              <label class="form-label">
+                🔗 Paste a URL
+                <span style="color:#9ca3af;font-weight:400;text-transform:none;font-size:11px">— the page content will be fetched and ingested automatically</span>
+              </label>
+              <input id="ingestUrlDirect" class="form-input" type="text"
+                placeholder="https://blog.algomaster.io/p/30-system-design-concepts" />
+            </div>
+            <div class="form-group" style="width:200px">
+              <label class="form-label">Title <span style="color:#9ca3af;font-weight:400;text-transform:none;font-size:11px">(optional)</span></label>
+              <input id="ingestUrlTitle" class="form-input" type="text" placeholder="e.g. System Design Concepts" />
+            </div>
+          </div>
+          <button class="ingest-btn" id="ingestUrlBtn" onclick="ingestFromUrl()" style="background:linear-gradient(135deg,#0369a1,#0284c7)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+              <circle cx="12" cy="12" r="10"/>
+              <line x1="2" y1="12" x2="22" y2="12"/>
+              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+            </svg>
+            Fetch &amp; Ingest URL
+          </button>
+        </div>
+
         <div class="divider"><span>or paste text manually</span></div>
 
         <!-- Quick templates -->
@@ -1042,6 +1070,49 @@
     } finally {
       btn.disabled = false;
       btn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg> Upload &amp; Ingest PDF`;
+    }
+  }
+
+  // ── Ingest from URL ──────────────────────────────────────────────────
+  async function ingestFromUrl() {
+    const url   = document.getElementById('ingestUrlDirect').value.trim();
+    const title = document.getElementById('ingestUrlTitle').value.trim();
+
+    if (!url) { showToast('error', '⚠️ Please enter a URL.'); return; }
+
+    const btn = document.getElementById('ingestUrlBtn');
+    btn.disabled = true;
+    btn.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="animation:spin 1s linear infinite"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-.06-5"/></svg> Fetching page…`;
+
+    try {
+      const res = await fetch('/api/documents/ingest-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, title })
+      });
+
+      const data = await res.json();
+
+      if (!res.ok) {
+        showToast('error', `⚠️ ${data.error || 'Failed to fetch URL'}`);
+        return;
+      }
+
+      const articleTitle = data.title || url;
+      const chars = data.characters ? ` · ${Number(data.characters).toLocaleString()} characters extracted` : '';
+      ingestedArticles.push({ title: articleTitle, url: data.url || url, time: now() });
+      renderArticles();
+
+      document.getElementById('ingestUrlDirect').value = '';
+      document.getElementById('ingestUrlTitle').value  = '';
+
+      showToast('success', `✅ "${articleTitle}" fetched and ingested${chars}`);
+
+    } catch (err) {
+      showToast('error', `⚠️ ${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg> Fetch &amp; Ingest URL`;
     }
   }
 
