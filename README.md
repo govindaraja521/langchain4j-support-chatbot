@@ -57,91 +57,104 @@ When the bot finds no relevant content to answer from, it returns `handoffRequir
 
 ```mermaid
 flowchart TB
-    direction TB
+    U1([👤 User\nOpens localhost:8083])
 
-    subgraph USER["👤 User — Browser"]
-        U1([Open Browser\nlocalhost:8083])
-        T1([Chat Tab])
-        T2([Ingest Document Tab])
-        U1 -->|navigates to| T1
-        U1 -->|navigates to| T2
+    subgraph UI["🖥️  Browser UI — Aurum AI"]
+        T1([💬 Chat Tab])
+        T2([📥 Ingest Document Tab])
     end
 
-    subgraph API["⚙️ Spring Boot API — Port 8083"]
+    subgraph API["⚙️  Spring Boot API — Port 8083"]
         C1[ChatController\nPOST /api/chat]
-        C2[DocumentController\nPOST /api/documents/ingest\nPOST /api/documents/upload\nPOST /api/documents/ingest-url\nDELETE /api/documents/clear]
+        C2[DocumentController\nPOST /upload · /ingest · /ingest-url\nDELETE /clear]
     end
 
-    subgraph CHAT_PIPE["🗨️ Chat Orchestration"]
-        P1[ChatService\nOrchestrator]
+    subgraph CHAT_PIPE["🔄  Chat Pipeline"]
+        P1[ChatService\nOrchestrates every step]
+        subgraph GUARDS["🛡️  Guardrails"]
+            G1[InputGuardrail\nBlocks unsafe input BEFORE LLM]
+            G2[OutputGuardrail\nBlocks unsafe output AFTER LLM]
+        end
+        subgraph HYBRID["🔍  Hybrid Retrieval"]
+            RS[RetrievalService\nVector + BM25 — RRF fusion + gate]
+            VS[(Vector Store\nInMemoryEmbeddingStore)]
+            BM[(BM25Index\nKeyword index)]
+        end
+        subgraph RAG["🧠  RAG Engine — LangChain4j"]
+            SA[SupportAssistant\n@AiService]
+            CR[ContentRetriever\nHybrid top-k chunks]
+        end
     end
 
-    subgraph INGEST_PIPE["📥 Ingestion Pipeline"]
-        P2[DocumentIngestionService\nText → Chunks → Embeddings + BM25]
+    subgraph INGEST["📦  Ingestion Pipeline"]
+        DIS[DocumentIngestionService\nSplit → Embed → Store]
+        VS2[(Vector Store)]
+        BM2[(BM25Index)]
     end
 
-    subgraph GUARDRAILS["🛡️ Guardrails — Input & Output"]
-        G1[InputGuardrail\nCheck before LLM]
-        G2[OutputGuardrail\nCheck after LLM]
-    end
-
-    subgraph RETRIEVAL["🔍 Hybrid Retrieval — RetrievalService"]
-        RS[RetrievalService\nVector + BM25 → RRF fusion\nPre-LLM relevance gate]
-        R3[(Vector Store\nInMemoryEmbeddingStore)]
-        BM[(BM25Index\nKeyword index)]
-    end
-
-    subgraph RAG["🧠 RAG Engine — LangChain4j"]
-        R1[SupportAssistant\n@AiService]
-        R2[ContentRetriever\nHybrid top-k chunks]
-    end
-
-    subgraph OPENAI["☁️ OpenAI API"]
-        O1[gpt-4o-mini\nChat Model]
+    subgraph OPENAI["☁️  OpenAI API"]
+        O1[gpt-4o-mini\nChat Completion]
         O2[text-embedding-3-small\nEmbedding Model]
     end
 
-    T1 ==>|POST /api/chat — user message| C1
-    T2 -->|POST /api/documents/* — file / URL / text| C2
+    U1 ==>|opens browser| UI
+    T1 ==>|"POST /api/chat {sessionId, message}"| C1
+    T2 -->|POST /api/documents/...| C2
 
-    C1 ==>|delegates chat request| P1
-    C2 -->|delegates ingestion| P2
+    C1 ==>|forwards request| P1
+    P1 ==>|check message first| G1
+    G1 ==>|✅ clean — proceed| RS
+    G1 -.->|"🔴 BLOCK\ninjection / off-topic"| C1
 
-    P1 ==>|passes user message| G1
-    G1 ==>|✅ clean input| RS
-    G1 -.->|🔴 blocked — injection or off-topic| C1
-    RS ==>|score ≥ threshold — context ready| R1
-    RS -.->|score below threshold — no relevant content| C1
+    RS -->|embed question + cosine search| VS
+    RS -->|tokenise question + BM25 search| BM
+    VS -.->|ranked vector hits| RS
+    BM -.->|ranked keyword hits| RS
+    RS ==>|"✅ best score >= 0.6\nfused top-k chunks"| SA
+    RS -.->|"🟡 score below 0.6\nskip LLM entirely"| C1
 
-    R1 ==>|build retrieval query| R2
-    R2 -->|semantic search request| R3
-    R2 -->|keyword search request| BM
-    R3 -.->|ranked vector hits| R2
-    BM -.->|ranked keyword hits| R2
-    R1 ==>|system prompt + chunks + question| O1
-    O1 -.->|LLM answer text| R1
-    R1 ==>|passes generated answer| G2
+    SA --> CR
+    CR -->|hybrid search| VS
+    CR -->|hybrid search| BM
+    VS -.->|top-k chunks| CR
+    BM -.->|top-k chunks| CR
+    CR -.->|fused context chunks| SA
+    SA ==>|system prompt + memory + chunks + question| O1
+    O1 -.->|generated answer| SA
+    SA ==>|check answer| G2
     G2 ==>|✅ clean answer| C1
-    G2 -.->|🔴 blocked or 🟡 handoff| C1
+    G2 -.->|"🔴 BLOCK — PII detected\n🟡 HANDOFF — low confidence"| C1
 
-    P2 -->|chunk text for embedding| O2
-    O2 -.->|1536-float vectors| R3
-    P2 -->|tokenised chunk words| BM
+    C2 -->|raw content| DIS
+    DIS -->|embed each chunk| O2
+    O2 -.->|1536-float vectors| VS2
+    DIS -->|tokenise each chunk| BM2
 
-    style USER        fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style API         fill:#fef3c7,stroke:#d97706,color:#78350f
-    style CHAT_PIPE   fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
-    style INGEST_PIPE fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
-    style GUARDRAILS  fill:#fef3c7,stroke:#d97706,color:#78350f
-    style RETRIEVAL   fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
-    style RAG         fill:#dcfce7,stroke:#16a34a,color:#14532d
-    style OPENAI      fill:#f1f5f9,stroke:#64748b,color:#1e293b
-    style R3          fill:#dcfce7,stroke:#16a34a,color:#14532d
-    style BM          fill:#dcfce7,stroke:#16a34a,color:#14532d
-    style G1          fill:#fef3c7,stroke:#d97706,color:#78350f
-    style G2          fill:#fef3c7,stroke:#d97706,color:#78350f
-    style O1          fill:#f1f5f9,stroke:#64748b,color:#1e293b
-    style O2          fill:#f1f5f9,stroke:#64748b,color:#1e293b
+    style U1       fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style UI       fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style T1       fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style T2       fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style C1       fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style C2       fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style CHAT_PIPE fill:#f8fafc,stroke:#6c63ff
+    style GUARDS   fill:#fef3c7,stroke:#d97706
+    style G1       fill:#fef3c7,stroke:#d97706,color:#78350f
+    style G2       fill:#fef3c7,stroke:#d97706,color:#78350f
+    style HYBRID   fill:#e0f2fe,stroke:#0369a1
+    style RS       fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style VS       fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style BM       fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style RAG      fill:#dcfce7,stroke:#16a34a
+    style SA       fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style CR       fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style INGEST   fill:#fef3c7,stroke:#d97706
+    style P1       fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style DIS      fill:#fef3c7,stroke:#d97706,color:#78350f
+    style VS2      fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style BM2      fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style OPENAI   fill:#f1f5f9,stroke:#64748b
+    style O1       fill:#f1f5f9,stroke:#64748b,color:#1e293b
+    style O2       fill:#f1f5f9,stroke:#64748b,color:#1e293b
 ```
 
 ---
@@ -158,42 +171,47 @@ Every ingestion path leads to the same pipeline. Only the entry point differs.
 
 ```mermaid
 flowchart TD
-    subgraph SOURCES["📥 Three Ways to Add Knowledge"]
+    subgraph SOURCES["📥  Three Ways to Add Knowledge"]
         S1([📄 Upload a File\nPDF · DOC · DOCX · TXT])
         S2([🔗 Paste a URL\nAny public web page])
         S3([📝 Paste Plain Text\nHelp article · policy · FAQ])
     end
 
-    subgraph HOW["⚙️ How Each Source Enters the System"]
-        H1[POST /api/documents/upload\nMultipart file upload]
-        H2[POST /api/documents/ingest-url\nServer fetches the page]
-        H3[POST /api/documents/ingest\nRaw text in request body]
+    subgraph ENDPOINTS["⚙️  API Endpoint per Source"]
+        H1["POST /api/documents/upload\nMultipart file — Apache Tika extracts text"]
+        H2["POST /api/documents/ingest-url\nServer fetches page — Tika strips HTML"]
+        H3["POST /api/documents/ingest\nPlain text in JSON request body"]
     end
 
-    subgraph PIPELINE["🔄 Same Pipeline for All Three Sources"]
-        P1[Text Extraction\nApache Tika / raw passthrough]
-        P2[Chunking\n500 tokens · 50 token overlap]
-        P3[Embedding + Keyword Indexing\nOpenAI + BM25]
-        P4[(Storage\nVector Store + BM25Index)]
-        P1 -->|plain text ready| P2
-        P2 -->|split at 500 tokens| P3
-        P3 -->|save vectors + tokens| P4
+    subgraph PIPELINE["🔄  Shared Pipeline — same for all three sources"]
+        direction LR
+        P1[/"✂️ Split into chunks\n500 tokens · 50 overlap"/]
+        P2[/"🔢 Embed each chunk\nOpenAI text-embedding-3-small"/]
+        P3[/"💾 Store in two indexes\nVector Store + BM25Index"/]
+        P1 -->|"chunk objects\nwith metadata"| P2
+        P2 -->|"1536-float vector\nper chunk"| P3
     end
 
-    S1 -->|PDF bytes / DOC / TXT| H1
-    S2 -->|public URL string| H2
-    S3 -->|plain text body| H3
-    H1 -->|extracted text| P1
-    H2 -->|fetched HTML stripped| P1
-    H3 -->|text accepted as-is| P1
+    S1 -->|"PDF / DOC / TXT bytes"| H1
+    S2 -->|"URL string"| H2
+    S3 -->|"raw text body"| H3
 
-    style SOURCES  fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style HOW      fill:#fef3c7,stroke:#d97706,color:#78350f
-    style PIPELINE fill:#dcfce7,stroke:#16a34a,color:#14532d
-    style S1       fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style S2       fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style S3       fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style P4       fill:#dcfce7,stroke:#16a34a,color:#14532d
+    H1 ==>|"extracted plain text\n+ page count"| P1
+    H2 ==>|"cleaned plain text\nfrom HTML"| P1
+    H3 ==>|"plain text\nas provided"| P1
+
+    style SOURCES   fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style S1        fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style S2        fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style S3        fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style ENDPOINTS fill:#fef3c7,stroke:#d97706
+    style H1        fill:#fef3c7,stroke:#d97706,color:#78350f
+    style H2        fill:#fef3c7,stroke:#d97706,color:#78350f
+    style H3        fill:#fef3c7,stroke:#d97706,color:#78350f
+    style PIPELINE  fill:#dcfce7,stroke:#16a34a
+    style P1        fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style P2        fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style P3        fill:#dcfce7,stroke:#16a34a,color:#14532d
 ```
 
 ---
@@ -202,48 +220,56 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A([📄 User uploads a file\nvia drag-and-drop in UI])
+    START([📄 User drags a file onto the UI\nand clicks Upload])
 
-    subgraph STEP1["📂 Step 1 · Extract Text"]
-        B1[Apache Tika reads the file bytes]
-        B2[Strips formatting — extracts plain text only]
-        B3[Also reads page count from PDF metadata\nstored as 'totalPages' on each chunk]
-        B1 -->|raw bytes parsed| B2
-        B2 -->|plain text stream| B3
+    subgraph STEP1["🔍  Step 1 · Extract Text — Apache Tika"]
+        B1["Tika reads raw file bytes\nauto-detects format"]
+        B2["Strips all formatting\nextracts plain text only"]
+        B3["Reads page count\nfrom PDF metadata"]
+        B1 -->|"decoded text stream"| B2
+        B2 -->|"plain text"| B3
     end
 
-    subgraph STEP2["✂️ Step 2 · Split into Chunks"]
-        C1[DocumentSplitter — recursive split]
-        C2[500 tokens per chunk · 50 token overlap\noverlap keeps context across chunk boundaries]
-        C3[Each chunk tagged with:\ntitle · url · page number · totalPages]
-        C1 -->|split at 500 tokens| C2
-        C2 -->|attach metadata| C3
+    subgraph STEP2["✂️  Step 2 · Split into Chunks — DocumentSplitter"]
+        C1["Recursive split at sentence boundaries"]
+        C2["500 tokens per chunk\n50 token overlap between chunks"]
+        C3["Each chunk tagged:\ntitle · url · page number · totalPages"]
+        C1 -->|"raw chunks"| C2
+        C2 -->|"sized chunks"| C3
     end
 
-    subgraph STEP3["🔢 Step 3 · Embed Each Chunk"]
-        D1[OpenAI text-embedding-3-small API call]
-        D2[Returns a vector — 1536 numbers\nthat represent the meaning of the chunk]
-        D1 -->|embed via OpenAI| D2
+    subgraph STEP3["🔢  Step 3 · Embed — OpenAI API"]
+        D1["One API call per chunk\ntext-embedding-3-small"]
+        D2["Returns 1536 floats\nrepresenting semantic meaning"]
+        D1 -->|"embedding response"| D2
     end
 
-    subgraph STEP4["💾 Step 4 · Store in Two Indexes"]
-        E1[(Vector Store\nInMemoryEmbeddingStore\nchunk text + vector + metadata)]
-        E2[(BM25Index\nchunk text tokenized\nword frequency map per chunk)]
-        E3[📁 data/embedding-store.json\nVector store saved to disk\nSurvives app restart]
-        E1 -->|serialise to JSON after every ingest| E3
+    subgraph STEP4["💾  Step 4 · Dual Storage"]
+        E1[("🗄️ Vector Store\nInMemoryEmbeddingStore\nstores vector + text + metadata")]
+        E2[("📋 BM25Index\nIn-memory keyword index\nstores word frequency map")]
+        E3["📁 data/embedding-store.json\nSerialized to disk after every ingest\nLoaded back automatically on restart"]
+        E1 -->|"serialise to JSON"| E3
     end
 
-    A -->|file bytes| STEP1
-    STEP1 -->|plain text| STEP2
-    STEP2 -->|chunk ready for embedding| STEP3
-    D2 -->|store vector + metadata| E1
-    C3 -->|index keywords| E2
+    START ==>|"file bytes + title"| STEP1
+    STEP1 ==>|"plain text + pageCount"| STEP2
+    STEP2 ==>|"tagged chunks"| STEP3
+    STEP3 -->|"vector per chunk"| E1
+    STEP2 -->|"chunk text"| E2
 
-    style A     fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style STEP1 fill:#fef3c7,stroke:#d97706,color:#78350f
-    style STEP2 fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
-    style STEP3 fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style STEP4 fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style START fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style STEP1 fill:#fef3c7,stroke:#d97706
+    style B1    fill:#fef3c7,stroke:#d97706,color:#78350f
+    style B2    fill:#fef3c7,stroke:#d97706,color:#78350f
+    style B3    fill:#fef3c7,stroke:#d97706,color:#78350f
+    style STEP2 fill:#f0f9ff,stroke:#0369a1
+    style C1    fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style C2    fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style C3    fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style STEP3 fill:#ede9ff,stroke:#6c63ff
+    style D1    fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style D2    fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style STEP4 fill:#dcfce7,stroke:#16a34a
     style E1    fill:#dcfce7,stroke:#16a34a,color:#14532d
     style E2    fill:#dcfce7,stroke:#16a34a,color:#14532d
     style E3    fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
@@ -257,56 +283,62 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A([🔗 User pastes a public URL\nand a title in the UI])
+    START([🔗 User pastes a URL and title\nthen clicks Fetch and Ingest])
 
-    subgraph STEP1["🌐 Step 1 · Fetch the Page"]
-        B1[Java HttpClient sends GET request\nwith 15-second timeout]
-        B2{HTTP status OK?}
-        B1 -->|request dispatched| B2
+    subgraph STEP1["🌐  Step 1 · Fetch Page — Java HttpClient"]
+        B1["HttpClient sends GET request\nUser-Agent: AurumAI/1.0\n15-second timeout"]
+        B2{"HTTP status\ncode?"}
+        ERR(["❌ Return error to user\nHTTP 4xx / 5xx"])
+        B1 -->|"HTTP response"| B2
+        B2 -->|"🔴 4xx / 5xx"| ERR
     end
 
-    ERR([❌ Return error response to user])
-
-    subgraph STEP2["🔍 Step 2 · Extract Text from HTML"]
-        C1[Apache Tika strips all HTML tags]
-        C2[Collapses excess whitespace]
-        C3[Plain text ready for chunking]
-        C1 -->|tags removed| C2
-        C2 -->|whitespace normalised| C3
+    subgraph STEP2["🔍  Step 2 · Extract Text — Apache Tika"]
+        C1["Tika parses raw HTML\nstrips all tags and scripts"]
+        C2["Collapses excess whitespace\nnormalises line breaks"]
+        C3["Clean plain text\nready for chunking"]
+        C1 -->|"stripped text"| C2
+        C2 -->|"normalised text"| C3
     end
 
-    subgraph STEP3["✂️ Step 3 · Split into Chunks"]
-        D[DocumentSplitter\n500 tokens · 50 overlap\nEach chunk tagged with title + url]
+    subgraph STEP3["✂️  Step 3 · Split into Chunks"]
+        D["DocumentSplitter\n500 tokens · 50 overlap\nEach chunk tagged with title + url"]
     end
 
-    subgraph STEP4["🔢 Step 4 · Embed Each Chunk"]
-        E[OpenAI text-embedding-3-small\nOne API call per chunk]
+    subgraph STEP4["🔢  Step 4 · Embed — OpenAI API"]
+        E["text-embedding-3-small\nOne API call per chunk\nReturns 1536-float vector"]
     end
 
-    subgraph STEP5["💾 Step 5 · Store in Two Indexes"]
-        F1[(Vector Store\nvectors + chunk text)]
-        F2[(BM25Index\nkeyword tokens)]
-        F3[📁 Saved to disk]
-        F1 -->|serialise to JSON after every ingest| F3
+    subgraph STEP5["💾  Step 5 · Dual Storage"]
+        F1[("🗄️ Vector Store\nvectors + text + metadata")]
+        F2[("📋 BM25Index\nword frequency map")]
+        F3["📁 data/embedding-store.json\nSaved to disk"]
+        F1 -->|"serialise"| F3
     end
 
-    A -->|URL string submitted| STEP1
-    B2 -->|❌ HTTP 4xx / 5xx| ERR
-    B2 -->|✅ HTTP 200 OK| STEP2
-    STEP2 -->|plain text extracted| STEP3
-    STEP3 -->|chunks with metadata| STEP4
-    E -->|store vector + metadata| F1
-    D -->|index keywords| F2
+    START ==>|"URL string + title"| STEP1
+    B2 ==>|"✅ 200 OK\nHTML body stream"| STEP2
+    STEP2 ==>|"clean plain text"| STEP3
+    STEP3 ==>|"tagged chunks"| STEP4
+    STEP4 -->|"vector per chunk"| F1
+    STEP3 -->|"chunk text"| F2
 
-    style A     fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style STEP1 fill:#fef3c7,stroke:#d97706,color:#78350f
-    style STEP2 fill:#fef3c7,stroke:#d97706,color:#78350f
-    style STEP3 fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
-    style STEP4 fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style STEP5 fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style START fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style STEP1 fill:#fef3c7,stroke:#d97706
+    style B1    fill:#fef3c7,stroke:#d97706,color:#78350f
+    style B2    fill:#fef3c7,stroke:#d97706,color:#78350f
+    style ERR   fill:#fee2e2,stroke:#dc2626,color:#991b1b
+    style STEP2 fill:#fef3c7,stroke:#d97706
+    style C1    fill:#fef3c7,stroke:#d97706,color:#78350f
+    style C2    fill:#fef3c7,stroke:#d97706,color:#78350f
+    style C3    fill:#fef3c7,stroke:#d97706,color:#78350f
+    style STEP3 fill:#f0f9ff,stroke:#0369a1
+    style D     fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style STEP4 fill:#ede9ff,stroke:#6c63ff
+    style E     fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style STEP5 fill:#dcfce7,stroke:#16a34a
     style F1    fill:#dcfce7,stroke:#16a34a,color:#14532d
     style F2    fill:#dcfce7,stroke:#16a34a,color:#14532d
-    style ERR   fill:#fee2e2,stroke:#dc2626,color:#991b1b
     style F3    fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
 ```
 
@@ -318,43 +350,47 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A([📝 User pastes title + URL + content\ninto the manual form in UI])
+    START([📝 User fills in title + URL + content\nand clicks Ingest Article])
 
-    subgraph STEP1["✅ Step 1 · Validate Input"]
-        B1{Content blank?}
-        B2[Return 400 error]
-        B3[Text accepted as-is — no extraction needed]
-        B1 -->|Yes — empty body| B2
-        B1 -->|No — text present| B3
+    subgraph STEP1["✅  Step 1 · Validate Input"]
+        B1{"Content\nblank?"}
+        ERR(["❌ Return 400 error\nContent must not be empty"])
+        OK["Text accepted as-is\nNo extraction needed"]
+        B1 -->|"🔴 Yes — empty body"| ERR
+        B1 -->|"✅ No — has content"| OK
     end
 
-    subgraph STEP2["✂️ Step 2 · Split into Chunks"]
-        C[DocumentSplitter\n500 tokens · 50 overlap\nEach chunk tagged with title + url]
+    subgraph STEP2["✂️  Step 2 · Split into Chunks"]
+        C["DocumentSplitter\n500 tokens · 50 overlap\nEach chunk tagged with title + url"]
     end
 
-    subgraph STEP3["🔢 Step 3 · Embed Each Chunk"]
-        D[OpenAI text-embedding-3-small\nOne API call per chunk]
+    subgraph STEP3["🔢  Step 3 · Embed — OpenAI API"]
+        D["text-embedding-3-small\nOne API call per chunk\nReturns 1536-float vector"]
     end
 
-    subgraph STEP4["💾 Step 4 · Store in Two Indexes"]
-        E1[(Vector Store\nvectors + chunk text)]
-        E2[(BM25Index\nkeyword tokens)]
-        E3[📁 Saved to disk]
-        E1 -->|serialise to JSON after every ingest| E3
+    subgraph STEP4["💾  Step 4 · Dual Storage"]
+        E1[("🗄️ Vector Store\nvectors + text + metadata")]
+        E2[("📋 BM25Index\nword frequency map")]
+        E3["📁 data/embedding-store.json\nSaved to disk"]
+        E1 -->|"serialise"| E3
     end
 
-    A -->|form submitted| STEP1
-    B3 -->|validated text| STEP2
-    STEP2 -->|chunks with metadata| STEP3
-    D -->|store vector + metadata| E1
-    C -->|index keywords| E2
+    START ==>|"title + url + content"| STEP1
+    OK ==>|"plain text"| STEP2
+    STEP2 ==>|"tagged chunks"| STEP3
+    STEP3 -->|"vector per chunk"| E1
+    STEP2 -->|"chunk text"| E2
 
-    style A     fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style STEP1 fill:#fef3c7,stroke:#d97706,color:#78350f
-    style STEP2 fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
-    style STEP3 fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style STEP4 fill:#dcfce7,stroke:#16a34a,color:#14532d
-    style B2    fill:#fee2e2,stroke:#dc2626,color:#991b1b
+    style START fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style STEP1 fill:#fef3c7,stroke:#d97706
+    style B1    fill:#fef3c7,stroke:#d97706,color:#78350f
+    style ERR   fill:#fee2e2,stroke:#dc2626,color:#991b1b
+    style OK    fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style STEP2 fill:#f0f9ff,stroke:#0369a1
+    style C     fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style STEP3 fill:#ede9ff,stroke:#6c63ff
+    style D     fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style STEP4 fill:#dcfce7,stroke:#16a34a
     style E1    fill:#dcfce7,stroke:#16a34a,color:#14532d
     style E2    fill:#dcfce7,stroke:#16a34a,color:#14532d
     style E3    fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
@@ -364,36 +400,39 @@ flowchart TD
 
 ### 2e. What the two storage indexes hold
 
-After every ingest — regardless of source — each chunk lands in both stores simultaneously.
+After every ingest — regardless of source — each chunk is written to both stores simultaneously.
 
 ```mermaid
 flowchart LR
-    CHUNK([One chunk of text\ne.g. 'To reset your password go to login...'])
+    CHUNK([/"🧩 One chunk of text\ne.g. 'To reset your password go to login...'"\])
 
-    subgraph VECTOR["💾 Vector Store — Semantic Search"]
-        V1[text-embedding-3-small converts\nthe chunk to 1536 numbers]
-        V2[(InMemoryEmbeddingStore\n0.021 · -0.14 · 0.87 · ...\n+ chunk text\n+ metadata)]
-        V3[📁 data/embedding-store.json\nPersisted after every ingest]
-        V1 -->|1536-float array| V2
-        V2 -->|serialise to JSON| V3
+    subgraph VECTOR["💾  Vector Store — semantic search"]
+        V1["text-embedding-3-small\nconverts chunk text to numbers"]
+        V2[("InMemoryEmbeddingStore\n[ 0.021, -0.14, 0.87, ... ]\n1536 floats + text + metadata")]
+        V3["📁 data/embedding-store.json\nPersisted to disk after every ingest\nLoaded back on app restart"]
+        V1 -->|"1536-float array"| V2
+        V2 -->|"serialise to JSON"| V3
     end
 
-    subgraph BM25["📋 BM25Index — Keyword Search"]
-        B1[Tokenizer splits text into words\n'reset' 'password' 'go' 'login']
-        B2[Counts how often each word appears\nin this chunk and across all chunks]
-        B3[(BM25Index\nreset: 2 · password: 3\nIn-memory only\nRebuilt on restart)]
-        B1 -->|word frequency map| B2
-        B2 -->|stored in DocEntry| B3
+    subgraph BM25["📋  BM25Index — keyword search"]
+        B1["Tokenizer splits into words\n'reset'  'password'  'go'  'login'"]
+        B2["Counts term frequency per chunk\nand document frequency across all chunks"]
+        B3[("BM25Index — DocEntry\n{ reset:2, password:3, login:1 }\nIn-memory only — no disk persistence")]
+        B1 -->|"word list"| B2
+        B2 -->|"stored in DocEntry"| B3
     end
 
-    CHUNK ==>|embed + store| VECTOR
-    CHUNK ==>|tokenise + index| BM25
+    CHUNK ==>|"embed and store vector"| VECTOR
+    CHUNK ==>|"tokenise and index keywords"| BM25
 
     style CHUNK  fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style VECTOR fill:#dcfce7,stroke:#16a34a,color:#14532d
-    style BM25   fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style VECTOR fill:#dcfce7,stroke:#16a34a
+    style V1     fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
     style V2     fill:#dcfce7,stroke:#16a34a,color:#14532d
     style V3     fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
+    style BM25   fill:#f0f9ff,stroke:#0369a1
+    style B1     fill:#fef3c7,stroke:#d97706,color:#78350f
+    style B2     fill:#fef3c7,stroke:#d97706,color:#78350f
     style B3     fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
 ```
 
@@ -403,7 +442,7 @@ flowchart LR
 | **Used for** | Semantic similarity search | Exact keyword search |
 | **Good at finding** | Meaning and context | Exact words, names, codes, emails |
 | **Persisted to disk?** | ✅ Yes — `data/embedding-store.json` | ❌ No — rebuilt in memory on restart |
-| **Survives restart?** | ✅ Yes | ❌ No — re-ingestion needed after restart |
+| **Survives restart?** | ✅ Yes | ❌ No — documents must be re-ingested |
 
 ---
 
@@ -413,85 +452,82 @@ This is exactly what happens from the moment you type a message to when you see 
 
 ```mermaid
 sequenceDiagram
-    actor User
-    participant UI as 🖥️ Aurum AI UI
-    participant CC as ChatController
-    participant CS as ChatService
-    participant IG as 🛡️ InputGuardrail
-    participant RS as 🔍 RetrievalService
-    participant VS as 💾 Vector Store
-    participant BM as 📋 BM25Index
-    participant SA as 🧠 SupportAssistant
-    participant CR as 🔄 ContentRetriever
+    actor User as 👤 User
+    participant UI  as 🖥️ Aurum AI UI
+    participant CC  as ⚙️ ChatController
+    participant CS  as 🔄 ChatService
+    participant IG  as 🛡️ InputGuardrail
+    participant RS  as 🔍 RetrievalService
+    participant VS  as 💾 Vector Store
+    participant BMI as 📋 BM25Index
+    participant SA  as 🧠 SupportAssistant
+    participant CR  as 🔄 ContentRetriever
     participant LLM as ☁️ OpenAI LLM
-    participant OG as 🛡️ OutputGuardrail
+    participant OG  as 🛡️ OutputGuardrail
 
-    User->>UI: Types a question
+    User->>UI: Types a question and hits Send
     UI->>CC: POST /api/chat { sessionId, message }
     CC->>CS: chat(request)
 
-    Note over CS,IG: ── STEP 1: Check the input ──
+    Note over CS,IG: ── STEP 1 · Input Guard ──────────────────────
     CS->>IG: check(userMessage)
-
     alt 🔴 Prompt injection detected
-        IG-->>CS: BLOCK — injection pattern matched
-        CS-->>UI: blocked:true · "Prompt injection detected"
-        UI-->>User: 🔴 Red blocked badge
-    else 🔴 Off-topic keyword
-        IG-->>CS: BLOCK — off-topic keyword matched
-        CS-->>UI: blocked:true · "Unrelated topic"
-        UI-->>User: 🔴 Red blocked badge
-    else ⚠️ PII in question
-        IG-->>CS: WARN — PII detected, passes through
+        IG-->>CS: BLOCK — "Prompt injection detected"
+        CS-->>UI: { blocked: true, reason: "Prompt injection" }
+        UI-->>User: 🔴 Blocked badge shown
+    else 🔴 Off-topic keyword matched
+        IG-->>CS: BLOCK — "Unrelated topic"
+        CS-->>UI: { blocked: true, reason: "Off-topic" }
+        UI-->>User: 🔴 Blocked badge shown
+    else ⚠️ PII detected in question
+        IG-->>CS: WARN — passes through, logged
     else ✅ Clean input
-        IG-->>CS: PASS — no issues found
+        IG-->>CS: PASS
     end
 
-    Note over CS,RS: ── STEP 2: Hybrid relevance gate ──
+    Note over CS,BMI: ── STEP 2 · Hybrid Relevance Gate ───────────
     CS->>RS: bestScore(userMessage)
-    RS->>VS: vector search — topK×2 candidates
-    RS->>BM: BM25 keyword search — topK×2 candidates
-    VS-->>RS: ranked vector hits
-    BM-->>RS: ranked keyword hits
-    Note over RS: RRF fusion → sort → topK
-    RS-->>CS: bestVectorScore returned
-
-    alt 🟡 Score below threshold (0.6)
-        CS-->>UI: noContent response — score too low
-        UI-->>User: 🟡 No relevant content found
+    RS->>VS: embed question + cosine similarity search topK×2
+    RS->>BMI: tokenise question + BM25 keyword search topK×2
+    VS-->>RS: ranked vector hits with similarity scores
+    BMI-->>RS: ranked keyword hits with BM25 scores
+    Note over RS: RRF fusion — merge both ranked lists — sort — trim to topK
+    RS-->>CS: bestVectorScore from fused results
+    alt 🟡 Best score below threshold 0.6
+        CS-->>UI: { answer: "No relevant content found..." }
+        UI-->>User: 🟡 No content badge — LLM never called
     end
 
-    Note over SA,CR: ── STEP 3: Retrieve context for LLM ──
-    CS->>SA: chat(sessionId, message)
-    SA->>CR: retrieve(query) — hybrid search
-    CR->>RS: hybridSearchAsSegments(query)
-    RS->>VS: semantic search — topK candidates
-    RS->>BM: keyword search — topK candidates
-    VS-->>RS: vector hit segments
-    BM-->>RS: keyword hit segments
-    RS-->>CR: RRF-fused top-k segments
-    CR-->>SA: fused top-k chunks as context
+    Note over SA,BMI: ── STEP 3 · Retrieve Context for LLM ────────
+    CS->>SA: chat(sessionId, userMessage)
+    SA->>CR: retrieve(query)
+    CR->>RS: hybridSearchAsSegments(question)
+    RS->>VS: vector search
+    RS->>BMI: BM25 search
+    VS-->>RS: vector hits
+    BMI-->>RS: keyword hits
+    RS-->>CR: fused top-k TextSegments
+    CR-->>SA: List of Content chunks
 
-    Note over SA,LLM: ── STEP 4: Generate answer ──
-    SA->>LLM: SystemPrompt + Session Memory + Fused Chunks + Question
-    LLM-->>SA: answer (grounded in chunks only)
+    Note over SA,LLM: ── STEP 4 · Generate Answer ─────────────────
+    SA->>LLM: SystemPrompt + session memory + fused chunks + question
+    LLM-->>SA: grounded answer text
     SA-->>CS: llmAnswer
 
-    Note over CS,OG: ── STEP 5: Check the output ──
+    Note over CS,OG: ── STEP 5 · Output Guard ────────────────────
     CS->>OG: check(llmAnswer)
-
-    alt 🔴 PII in answer (credit card / SSN)
-        OG-->>CS: BLOCK — sensitive data detected
-        CS-->>UI: blocked:true · "Sensitive data removed"
-        UI-->>User: 🔴 Red blocked badge
-    else 🟡 Low-confidence handoff phrase
-        OG-->>CS: HANDOFF — low-confidence phrase found
-        CS-->>UI: handoffRequired:true + answer
-        UI-->>User: 🟡 Yellow handoff badge
+    alt 🔴 PII in answer — credit card or SSN pattern
+        OG-->>CS: BLOCK — "Sensitive data detected"
+        CS-->>UI: { blocked: true }
+        UI-->>User: 🔴 Blocked badge shown
+    else 🟡 Low-confidence handoff phrase detected
+        OG-->>CS: HANDOFF
+        CS-->>UI: { handoffRequired: true, answer: text }
+        UI-->>User: 🟡 Handoff badge — human agent flagged
     else ✅ Clean answer
-        OG-->>CS: PASS — answer safe to deliver
-        CS-->>UI: answer text
-        UI-->>User: 🟣 Purple answer bubble
+        OG-->>CS: PASS
+        CS-->>UI: { answer: text, confidence: score }
+        UI-->>User: 🟣 Answer bubble with source citation
     end
 ```
 
@@ -503,51 +539,62 @@ Two guardrails run on every message — one before the LLM, one after.
 
 ```mermaid
 flowchart TD
-    START([💬 User Message]) --> IG
+    START([💬 User Message arrives])
 
-    subgraph INPUT_GUARD["🛡️ InputGuardrail — Runs BEFORE LLM"]
-        IG{Check input}
-        IG -->|🔴 Injection pattern matched\nignore / jailbreak / act as| IB[🔴 BLOCK\nPrompt injection]
-        IG -->|🔴 Off-topic keyword matched\nlottery / casino / bitcoin price| OB[🔴 BLOCK\nOff-topic request]
-        IG -->|⚠️ PII detected\ncredit card / SSN| PW[⚠️ WARN\nPasses through\nLogged for review]
-        IG -->|✅ No patterns matched| PASS1
-        PW -->|⚠️ logged, then forwarded| PASS1
+    subgraph INPUT_GUARD["🛡️  InputGuardrail — runs BEFORE LLM"]
+        IG{"What kind\nof input?"}
+        IB["🔴 BLOCK\nPrompt injection detected\nignore instructions · jailbreak · act as"]
+        OB["🔴 BLOCK\nOff-topic request\nlottery · casino · stock price · bitcoin"]
+        PW["⚠️ WARN — passes through\nPII detected in question\nCredit card or SSN pattern\nLogged for review"]
+        PASS1(["✅ PASS\nClean input — proceed to retrieval"])
+        IG -->|"injection pattern matched"| IB
+        IG -->|"off-topic keyword matched"| OB
+        IG -->|"PII pattern matched"| PW
+        IG -->|"no issues found"| PASS1
+        PW -->|"logged — still passes"| PASS1
     end
 
-    PASS1([✅ PASS — to LLM]) ==> LLM
-
-    subgraph LLM_BOX["🧠 RAG + LLM Processing"]
-        LLM[[SupportAssistant\nRetrieves chunks → generates answer]]
+    subgraph LLM_BOX["🧠  RAG + LLM — SupportAssistant"]
+        LLMN[["Hybrid retrieval → fused chunks\n→ prompt → OpenAI gpt-4o-mini\n→ grounded answer"]]
     end
 
-    LLM ==> OG
-
-    subgraph OUTPUT_GUARD["🛡️ OutputGuardrail — Runs AFTER LLM"]
-        OG{Check output}
-        OG -->|🔴 PII in response\ncredit card / SSN leaked| OGB[🔴 BLOCK\nSensitive data removed]
-        OG -->|🟡 Exact handoff phrase found\ni'm not sure – let me connect| HO[🟡 HANDOFF\nhandoffRequired: true]
-        OG -->|✅ No issues found| PASS2
+    subgraph OUTPUT_GUARD["🛡️  OutputGuardrail — runs AFTER LLM"]
+        OG{"What kind\nof output?"}
+        OGB["🔴 BLOCK\nPII leaked in response\nCredit card or SSN in answer"]
+        HO["🟡 HANDOFF\nLow-confidence phrase detected\nhandoffRequired set to true"]
+        PASS2(["✅ PASS\nClean answer — deliver to user"])
+        OG -->|"PII pattern in answer"| OGB
+        OG -->|"handoff phrase matched"| HO
+        OG -->|"no issues found"| PASS2
     end
 
-    PASS2([✅ PASS — answer delivered])
+    RB(["🔴 ChatResponse\nblocked: true"])
+    RH(["🟡 ChatResponse\nhandoffRequired: true\nanswer included"])
+    RA(["🟣 ChatResponse\nanswer: text\nconfidence: score"])
 
-    IB  --> RB([ChatResponse\nblocked: true])
-    OB  --> RB
-    OGB --> RB
-    HO  --> RH([ChatResponse\nhandoffRequired: true])
-    PASS2 --> RA([ChatResponse\nanswer: text ✅])
+    START ==>|"check message"| IG
+    PASS1 ==>|"clean — call LLM"| LLMN
+    IB -.->|"blocked"| RB
+    OB -.->|"blocked"| RB
+    LLMN ==>|"check answer"| OG
+    OGB -.->|"blocked"| RB
+    HO -.->|"flagged"| RH
+    PASS2 ==>|"delivered"| RA
 
-    style IB    fill:#fee2e2,stroke:#dc2626,color:#991b1b
-    style OB    fill:#fee2e2,stroke:#dc2626,color:#991b1b
-    style OGB   fill:#fee2e2,stroke:#dc2626,color:#991b1b
-    style PW    fill:#fef3c7,stroke:#d97706,color:#78350f
-    style HO    fill:#fef3c7,stroke:#d97706,color:#78350f
-    style PASS1 fill:#dcfce7,stroke:#16a34a,color:#14532d
-    style PASS2 fill:#dcfce7,stroke:#16a34a,color:#14532d
-    style RB    fill:#fee2e2,stroke:#dc2626,color:#991b1b
-    style RH    fill:#fef3c7,stroke:#d97706,color:#78350f
-    style RA    fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style LLM   fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style START  fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style IG     fill:#fef3c7,stroke:#d97706,color:#78350f
+    style IB     fill:#fee2e2,stroke:#dc2626,color:#991b1b
+    style OB     fill:#fee2e2,stroke:#dc2626,color:#991b1b
+    style PW     fill:#fef3c7,stroke:#d97706,color:#78350f
+    style PASS1  fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style LLMN   fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style OG     fill:#fef3c7,stroke:#d97706,color:#78350f
+    style OGB    fill:#fee2e2,stroke:#dc2626,color:#991b1b
+    style HO     fill:#fef3c7,stroke:#d97706,color:#78350f
+    style PASS2  fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style RB     fill:#fee2e2,stroke:#dc2626,color:#991b1b
+    style RH     fill:#fef3c7,stroke:#d97706,color:#78350f
+    style RA     fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
 ```
 
 ---
@@ -558,79 +605,86 @@ This diagram shows exactly why the bot only answers from your documents.
 
 ```mermaid
 flowchart TD
-    subgraph QUERY["❓ Step 1 — Embed the Question"]
-        Q([User asks a question])
-        QE[OpenAI Embedding Model\nConverts question into a vector]
-        Q -->|question text| QE
+    subgraph STEP1["❓  Step 1 · Embed the Question"]
+        Q([👤 User asks a question])
+        QE["OpenAI text-embedding-3-small\nConverts question text into 1536 floats"]
+        Q ==>|"question text"| QE
     end
 
-    subgraph HYBRID["🔍 Step 2 — Hybrid Search"]
+    subgraph STEP2["🔍  Step 2 · Hybrid Search — both run in parallel"]
         direction LR
-        VS[Vector Search\nCosine similarity\ntopK×2 candidates]
-        BM[BM25 Keyword Search\nTerm frequency + IDF\ntopK×2 candidates]
-        RRF[RRF Fusion\nα=bm25Weight · k=60\nScore = α÷60+bRank + 1-α÷60+vRank]
-        QE -->|question vector| VS
-        QE -->|question tokens| BM
-        VS -->|ranked vector hits| RRF
-        BM -->|ranked keyword hits| RRF
+        VS["Vector Search\nCosine similarity against stored vectors\ntopK×2 candidates"]
+        BMH["BM25 Keyword Search\nTerm frequency × IDF scoring\ntopK×2 candidates"]
+        RRF["RRF Fusion\nalpha = bm25Weight = 0.5  ·  k = 60\nscore = alpha÷(60+bRank) + (1-alpha)÷(60+vRank)"]
+        QE -->|"question vector"| VS
+        QE -->|"question tokens"| BMH
+        VS -->|"ranked vector hits"| RRF
+        BMH -->|"ranked keyword hits"| RRF
     end
 
-    subgraph GATE["🚦 Step 3 — Relevance Gate"]
-        BEST[Best vector score\nfrom fused results]
-        BEST -->|score ≥ 0.6 — relevant content found| PASS[✅ Proceed to LLM]
-        BEST -->|score below 0.6 — nothing useful found| SKIP[🟡 Skip LLM\nReturn noContent]
+    subgraph STEP3["🚦  Step 3 · Relevance Gate"]
+        BEST["Extract best raw vector score\nfrom the fused result set"]
+        PASS(["✅ score >= 0.6\nProceed to LLM"])
+        SKIP(["🟡 score below 0.6\nSkip LLM — return noContent"])
+        BEST -->|"score >= threshold"| PASS
+        BEST -->|"score below threshold"| SKIP
     end
 
-    RRF -->|top-k fused results| BEST
-
-    subgraph STORE["💾 Step 3b — Top-k Chunks After Gate"]
-        D1[Chunk A · vScore 0.92 ✅\nHighly relevant]
-        D2[Chunk B · vScore 0.87 ✅\nHighly relevant — BM25 boosted]
-        D3[Chunk C · vScore 0.71 ✅\nRelevant]
-        D4[Chunk D · vScore 0.21\nBelow threshold]
+    subgraph STEP4["📄  Step 4 · Top-k Chunks from Your Documents"]
+        D1["Chunk A — vScore 0.92 ✅  Highly relevant"]
+        D2["Chunk B — vScore 0.87 ✅  Highly relevant — BM25 boosted"]
+        D3["Chunk C — vScore 0.71 ✅  Relevant"]
+        D4["Chunk D — vScore 0.21 ❌  Below threshold — excluded"]
     end
 
-    EXCL([❌ Excluded from context])
-
-    PASS -->|passes threshold| D1
-    PASS -->|passes threshold| D2
-    PASS -->|passes threshold| D3
-    PASS -->|below threshold| D4
-    D4 -->|❌ excluded — score too low| EXCL
-
-    subgraph PROMPT["🧠 Step 4 — Build LLM Prompt"]
-        PR[System instruction + Session memory\n+ Fused chunks A, B, C\n+ User question\nSent to OpenAI gpt-4o-mini]
+    subgraph STEP5["🧠  Step 5 · Build LLM Prompt"]
+        PR["System instruction\n+ Session memory (last N turns)\n+ Fused chunks A, B, C as context\n+ User question\n→ Sent to OpenAI gpt-4o-mini"]
     end
 
-    D1 -->|injected as context| PROMPT
-    D2 -->|injected as context| PROMPT
-    D3 -->|injected as context| PROMPT
-
-    subgraph RESULT["✅ Step 5 — Grounded Answer"]
-        AN([Answer with source citation\nOnly from chunks A, B, C])
+    subgraph STEP6["✅  Step 6 · Grounded Answer"]
+        AN([Answer with source citation\nOnly facts from chunks A, B, C])
     end
 
-    PROMPT -->|grounded answer generated| AN
+    RRF -->|"fused ranked results"| BEST
+    PASS -->|"retrieve top-k"| D1
+    PASS -->|"retrieve top-k"| D2
+    PASS -->|"retrieve top-k"| D3
+    PASS -->|"excluded"| D4
+    D1 -->|"inject as context"| STEP5
+    D2 -->|"inject as context"| STEP5
+    D3 -->|"inject as context"| STEP5
+    STEP5 ==>|"complete prompt"| AN
 
-    style QUERY   fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style HYBRID  fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
-    style GATE    fill:#fef3c7,stroke:#d97706,color:#78350f
-    style STORE   fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
-    style PROMPT  fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
-    style RESULT  fill:#dcfce7,stroke:#16a34a,color:#14532d
-    style D4      fill:#fee2e2,stroke:#dc2626,color:#991b1b
-    style EXCL    fill:#fee2e2,stroke:#dc2626,color:#991b1b
-    style SKIP    fill:#fef3c7,stroke:#d97706,color:#78350f
+    style STEP1 fill:#ede9ff,stroke:#6c63ff
+    style Q     fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style QE    fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
+    style STEP2 fill:#f0f9ff,stroke:#0369a1
+    style VS    fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style BMH   fill:#f0f9ff,stroke:#0369a1,color:#0c4a6e
+    style RRF   fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
+    style STEP3 fill:#fef3c7,stroke:#d97706
+    style BEST  fill:#fef3c7,stroke:#d97706,color:#78350f
+    style PASS  fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style SKIP  fill:#fef3c7,stroke:#d97706,color:#78350f
+    style STEP4 fill:#e0f2fe,stroke:#0369a1
+    style D1    fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style D2    fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style D3    fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style D4    fill:#fee2e2,stroke:#dc2626,color:#991b1b
+    style STEP5 fill:#f8fafc,stroke:#94a3b8
+    style PR    fill:#f8fafc,stroke:#94a3b8,color:#1e293b
+    style STEP6 fill:#dcfce7,stroke:#16a34a
+    style AN    fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
 ```
 
 **The key rule — the LLM only sees the retrieved chunks, not your whole document library or its own training data.**
 
 | Situation | What happens |
 |---|---|
-| Question matches ingested content semantically | Vector search scores high, chunks retrieved |
+| Question matches ingested content semantically | Vector search scores high — chunks retrieved |
 | Question uses exact terms / product codes / names | BM25 boosts those chunks up the fused ranking |
-| Both vector and keyword signals present | RRF combines both; best chunks surface regardless of which path found them |
-| Nothing scores above 0.6 (vector) | LLM skipped entirely, noContent response returned |
+| Both vector and keyword signals present | RRF combines both — best chunks surface regardless of which path found them |
+| Nothing scores above 0.6 (vector) | LLM skipped entirely — noContent response returned |
 | Content not ingested at all | Same as above |
 
 ---
@@ -641,33 +695,33 @@ flowchart TD
 flowchart LR
     BOT([🤖 Aurum AI Chatbot])
 
-    subgraph CAN["✅ Bot CAN Answer"]
-        C1([✅ Questions about\nyour uploaded PDFs])
-        C2([✅ Questions about\nfetched URL pages])
-        C3([✅ Questions about\npasted text articles])
-        C4([✅ 4 built-in sample articles\nPassword · Billing\nCancellation · Support hours])
-        C5([✅ Follow-up questions\nusing session memory])
+    subgraph CAN["✅  Bot CAN Answer"]
+        C1(["📄 Questions about\nyour uploaded PDFs"])
+        C2(["🔗 Questions about\nfetched URL pages"])
+        C3(["📝 Questions about\npasted text articles"])
+        C4(["📚 4 built-in sample articles\nPassword · Billing · Cancellation · Support"])
+        C5(["💬 Follow-up questions\nusing per-session memory"])
     end
 
-    subgraph CANNOT["❌ Bot CANNOT Answer"]
-        N1([❌ Content not in any ingested document\n→ Handoff triggered])
-        N2([❌ General knowledge\nno AI training data used])
-        N3([❌ Scanned image PDFs\nno text to extract])
-        N4([❌ JS-rendered pages behind login\nserver fetch gets empty HTML])
-        N5([❌ Blocked topics\nlottery · casino · gambling])
+    subgraph CANNOT["❌  Bot CANNOT Answer"]
+        N1(["🚫 Content not in any\ningested document\nHandoff triggered"])
+        N2(["🚫 General knowledge\nAI training data not used"])
+        N3(["🚫 Scanned image PDFs\nNo selectable text"])
+        N4(["🚫 JS-rendered pages\nServer gets empty HTML"])
+        N5(["🚫 Blocked topics\nlottery · casino · gambling"])
     end
 
-    BOT -->|answers from ingested knowledge| CAN
-    BOT -->|cannot help — scope boundary| CANNOT
+    BOT -->|"finds relevant chunks"| CAN
+    BOT -->|"no relevant chunks found"| CANNOT
 
     style BOT    fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
-    style CAN    fill:#dcfce7,stroke:#16a34a,color:#14532d
-    style CANNOT fill:#fee2e2,stroke:#dc2626,color:#991b1b
+    style CAN    fill:#dcfce7,stroke:#16a34a
     style C1     fill:#dcfce7,stroke:#16a34a,color:#14532d
     style C2     fill:#dcfce7,stroke:#16a34a,color:#14532d
     style C3     fill:#dcfce7,stroke:#16a34a,color:#14532d
     style C4     fill:#dcfce7,stroke:#16a34a,color:#14532d
     style C5     fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style CANNOT fill:#fee2e2,stroke:#dc2626
     style N1     fill:#fee2e2,stroke:#dc2626,color:#991b1b
     style N2     fill:#fee2e2,stroke:#dc2626,color:#991b1b
     style N3     fill:#fee2e2,stroke:#dc2626,color:#991b1b
@@ -975,7 +1029,7 @@ curl http://localhost:8083/api/health
 ┌─────────────────────┬──────────────────────────────────────────────────────┐
 │   SIDEBAR           │  [ Chat ]  [ Ingest Document 3 ]          [ + ]       │
 │                     ├──────────────────────────────────────────────────────┤
-│  🔮 Aurum AI     │                                                        │
+│  🔮 Aurum AI        │                                                        │
 │  sess-abc123  🔄    │   ╔══════════════════════════════════════════╗         │
 │  ● Connected        │   ║   📄 Drop your PDF here or click browse  ║         │
 │                     │   ║                                          ║         │
