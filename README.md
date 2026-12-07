@@ -392,7 +392,7 @@ flowchart TD
     style D     fill:#ede9ff,stroke:#6c63ff,color:#1e1b4b
     style STEP4 fill:#dcfce7,stroke:#16a34a
     style E1    fill:#dcfce7,stroke:#16a34a,color:#14532d
-    style E2    fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style E2    fil:#dcfce7,stroke:#16a34a,color:#14532d
     style E3    fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
 ```
 
@@ -404,7 +404,7 @@ After every ingest — regardless of source — each chunk is written to both st
 
 ```mermaid
 flowchart LR
-    CHUNK["?? One chunk of text � e.g. To reset your password go to login..."]
+    CHUNK["?? One chunk of text � e.g. To reset your password go to login..."]
 
     subgraph VECTOR["💾  Vector Store — semantic search"]
         V1["text-embedding-3-small\nconverts chunk text to numbers"]
