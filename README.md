@@ -33,6 +33,11 @@ When the bot finds no relevant content to answer from, it returns `handoffRequir
 
 1. [How the System Works — Big Picture](#1-how-the-system-works--big-picture)
 2. [Document Ingestion Flow](#2-document-ingestion-flow)
+   - [2a. Three ingestion sources](#2a-three-ingestion-sources)
+   - [2b. File upload (PDF / DOC / TXT)](#2b-source-1--file-upload-pdf--doc--txt)
+   - [2c. URL fetch](#2c-source-2--url-fetch)
+   - [2d. Plain text paste](#2d-source-3--plain-text-paste)
+   - [2e. What the two storage indexes hold](#2e-what-the-two-storage-indexes-hold)
 3. [Chat Request Flow](#3-chat-request-flow)
 4. [Guardrail Decision Tree](#4-guardrail-decision-tree)
 5. [RAG — How Questions Get Answered](#5-rag--how-questions-get-answered)
@@ -132,67 +137,224 @@ flowchart TB
 
 ## 2. Document Ingestion Flow
 
-This is how your PDF, URL, or text gets turned into searchable knowledge.
+This is how a document gets turned into searchable knowledge — split, embedded into vectors, and keyword-indexed — ready for the chatbot to retrieve from.
+
+---
+
+### 2a. Three ingestion sources
+
+Every ingestion path leads to the same pipeline. Only the entry point differs.
+
+```mermaid
+flowchart TD
+    subgraph SOURCES["📥 Three Ways to Add Knowledge"]
+        S1([📄 Upload a File\nPDF · DOC · DOCX · TXT])
+        S2([🔗 Paste a URL\nAny public web page])
+        S3([📝 Paste Plain Text\nHelp article · policy · FAQ])
+    end
+
+    subgraph HOW["⚙️ How each source enters the system"]
+        H1["POST /api/documents/upload\nMultipart file upload"]
+        H2["POST /api/documents/ingest-url\nServer fetches the page"]
+        H3["POST /api/documents/ingest\nRaw text in request body"]
+    end
+
+    subgraph PIPELINE["🔄 Same pipeline from here for all three"]
+        P1[Text Extraction]
+        P2[Chunking]
+        P3[Embedding + Keyword Indexing]
+        P4[Storage]
+        P1 --> P2 --> P3 --> P4
+    end
+
+    S1 --> H1 --> P1
+    S2 --> H2 --> P1
+    S3 --> H3 --> P1
+
+    style SOURCES  fill:#ede9ff,stroke:#6c63ff
+    style HOW      fill:#fef3c7,stroke:#d97706
+    style PIPELINE fill:#dcfce7,stroke:#16a34a
+```
+
+---
+
+### 2b. Source 1 — File upload (PDF / DOC / TXT)
+
+```mermaid
+flowchart TD
+    A([📄 User uploads a file\nvia drag-and-drop in UI])
+
+    subgraph STEP1["Step 1 · Extract text"]
+        B1[Apache Tika reads the file bytes]
+        B2[Strips formatting — extracts plain text only]
+        B3[Also reads page count from PDF metadata\nstored as 'totalPages' on each chunk]
+        B1 --> B2 --> B3
+    end
+
+    subgraph STEP2["Step 2 · Split into chunks"]
+        C1[DocumentSplitter — recursive split]
+        C2["500 tokens per chunk · 50 token overlap\n(overlap keeps context across chunk boundaries)"]
+        C3["Each chunk tagged with:\ntitle · url · page number · totalPages"]
+        C1 --> C2 --> C3
+    end
+
+    subgraph STEP3["Step 3 · Embed each chunk"]
+        D1[OpenAI text-embedding-3-small API call]
+        D2["Returns a vector — 1536 numbers\nthat represent the meaning of the chunk"]
+        D1 --> D2
+    end
+
+    subgraph STEP4["Step 4 · Store in two indexes"]
+        E1[(Vector Store\nInMemoryEmbeddingStore\nchunk text + vector + metadata)]
+        E2[(BM25Index\nchunk text tokenized\nword frequency map per chunk)]
+        E3[📁 data/embedding-store.json\nVector store saved to disk\nSurvives app restart]
+        E1 --> E3
+    end
+
+    A --> STEP1 --> STEP2 --> STEP3 --> STEP4
+
+    style STEP1 fill:#fef3c7,stroke:#d97706
+    style STEP2 fill:#f0f9ff,stroke:#0369a1
+    style STEP3 fill:#ede9ff,stroke:#6c63ff
+    style STEP4 fill:#dcfce7,stroke:#16a34a
+    style E3    fill:#e0f2fe,stroke:#0369a1
+```
+
+> ⚠️ Scanned PDFs (photos saved as PDF) contain no selectable text — Tika cannot extract from them. Only digital text-based PDFs work.
+
+---
+
+### 2c. Source 2 — URL fetch
+
+```mermaid
+flowchart TD
+    A([🔗 User pastes a public URL\nand a title in the UI])
+
+    subgraph STEP1["Step 1 · Fetch the page"]
+        B1[Java HttpClient sends GET request\nwith 15-second timeout]
+        B2{HTTP status OK?}
+        B3[Return error to user]
+        B2 -->|No — 4xx / 5xx| B3
+        B1 --> B2
+    end
+
+    subgraph STEP2["Step 2 · Extract text from HTML"]
+        C1[Apache Tika strips all HTML tags]
+        C2[Collapses excess whitespace]
+        C3[Plain text ready for chunking]
+        C1 --> C2 --> C3
+    end
+
+    subgraph STEP3["Step 3 · Split into chunks"]
+        D["DocumentSplitter\n500 tokens · 50 overlap\nEach chunk tagged with title + url"]
+    end
+
+    subgraph STEP4["Step 4 · Embed each chunk"]
+        E[OpenAI text-embedding-3-small\nOne API call per chunk]
+    end
+
+    subgraph STEP5["Step 5 · Store in two indexes"]
+        F1[(Vector Store\nvectors + chunk text)]
+        F2[(BM25Index\nkeyword tokens)]
+        F3[📁 Saved to disk]
+        F1 --> F3
+    end
+
+    B2 -->|Yes — 200| STEP2
+    STEP2 --> STEP3 --> STEP4 --> STEP5
+
+    style STEP1 fill:#fef3c7,stroke:#d97706
+    style STEP2 fill:#fef3c7,stroke:#d97706
+    style STEP3 fill:#f0f9ff,stroke:#0369a1
+    style STEP4 fill:#ede9ff,stroke:#6c63ff
+    style STEP5 fill:#dcfce7,stroke:#16a34a
+    style B3    fill:#fee2e2,stroke:#dc2626
+    style F3    fill:#e0f2fe,stroke:#0369a1
+```
+
+> ⚠️ JavaScript-rendered pages (SPAs, login-walled pages) return limited content — the server fetches raw HTML only, not JS-rendered output.
+
+---
+
+### 2d. Source 3 — Plain text paste
+
+```mermaid
+flowchart TD
+    A([📝 User pastes title + URL + content\ninto the manual form in UI])
+
+    subgraph STEP1["Step 1 · Validate"]
+        B1{Content blank?}
+        B2[Return 400 error]
+        B3[Text accepted as-is — no extraction needed]
+        B1 -->|Yes| B2
+        B1 -->|No| B3
+    end
+
+    subgraph STEP2["Step 2 · Split into chunks"]
+        C["DocumentSplitter\n500 tokens · 50 overlap\nEach chunk tagged with title + url"]
+    end
+
+    subgraph STEP3["Step 3 · Embed each chunk"]
+        D[OpenAI text-embedding-3-small\nOne API call per chunk]
+    end
+
+    subgraph STEP4["Step 4 · Store in two indexes"]
+        E1[(Vector Store\nvectors + chunk text)]
+        E2[(BM25Index\nkeyword tokens)]
+        E3[📁 Saved to disk]
+        E1 --> E3
+    end
+
+    A --> STEP1
+    B3 --> STEP2 --> STEP3 --> STEP4
+
+    style STEP1 fill:#fef3c7,stroke:#d97706
+    style STEP2 fill:#f0f9ff,stroke:#0369a1
+    style STEP3 fill:#ede9ff,stroke:#6c63ff
+    style STEP4 fill:#dcfce7,stroke:#16a34a
+    style B2    fill:#fee2e2,stroke:#dc2626
+    style E3    fill:#e0f2fe,stroke:#0369a1
+```
+
+---
+
+### 2e. What the two storage indexes hold
+
+After every ingest — regardless of source — each chunk lands in both stores simultaneously.
 
 ```mermaid
 flowchart LR
-    subgraph INPUT["📥 Three Ways to Ingest"]
-        A1([📄 Upload PDF / DOC / TXT\nDrag and drop in UI])
-        A2([🔗 Paste a URL\nServer fetches the page])
-        A3([📝 Paste Text\nManual form in UI])
+    CHUNK([One chunk of text\ne.g. 'To reset your password go to login...'])
+
+    subgraph VECTOR["💾 Vector Store — for semantic search"]
+        V1["text-embedding-3-small converts\nthe chunk to 1536 numbers"]
+        V2[("InMemoryEmbeddingStore\n[ 0.021, -0.14, 0.87, ... ]\n+ chunk text\n+ metadata")]
+        V3["📁 data/embedding-store.json\nPersisted after every ingest"]
+        V1 --> V2 --> V3
     end
 
-    subgraph EXTRACT["🔍 Text Extraction"]
-        B1[Apache Tika\nExtracts text from file]
-        B2[Java HttpClient\nFetches page content\nTika extracts text from HTML]
-        B3[Raw text from paste]
+    subgraph BM25["📋 BM25Index — for keyword search"]
+        B1["Tokenizer splits text into words\n'reset' 'password' 'go' 'login'"]
+        B2["Counts how often each word appears\nin this chunk and across all chunks"]
+        B3[("BM25Index\n{ 'reset': 2, 'password': 3 }\nIn-memory only\nRebuilt on restart")]
+        B1 --> B2 --> B3
     end
 
-    subgraph SPLIT["✂️ Chunking"]
-        C[DocumentSplitter\nRecursive split\n500 tokens per chunk\n50 token overlap]
-    end
+    CHUNK --> VECTOR
+    CHUNK --> BM25
 
-    subgraph EMBED["🔢 Embedding"]
-        D[OpenAI\ntext-embedding-3-small\nConverts each chunk to a vector]
-    end
-
-    subgraph STORE["💾 Storage"]
-        E[(InMemoryEmbeddingStore\nVectors + text in memory)]
-        F[📁 data/embedding-store.json\nPersisted to disk after every ingest\nLoaded back on app restart]
-    end
-
-    A1 --> B1
-    A2 --> B2
-    A3 --> B3
-    B1 --> C
-    B2 --> C
-    B3 --> C
-    C --> D
-    D --> E
-    E --> F
-
-    style INPUT   fill:#ede9ff,stroke:#6c63ff
-    style EXTRACT fill:#fef3c7,stroke:#d97706
-    style SPLIT   fill:#f0f9ff,stroke:#0369a1
-    style EMBED   fill:#dcfce7,stroke:#16a34a
-    style STORE   fill:#e0f2fe,stroke:#0369a1
-    style F       fill:#dcfce7,stroke:#16a34a
+    style VECTOR fill:#dcfce7,stroke:#16a34a
+    style BM25   fill:#f0f9ff,stroke:#0369a1
+    style V3     fill:#e0f2fe,stroke:#0369a1
 ```
 
-**What happens step by step:**
-
-| Step | PDF Upload | URL Fetch | Text Paste |
-|---|---|---|---|
-| Input | Multipart file | Public URL string | Plain text |
-| Extraction | Apache Tika reads file bytes | HttpClient fetches page, Tika strips HTML | Used as-is |
-| Split | 500-token chunks, 50 overlap | Same | Same |
-| Embed | OpenAI `text-embedding-3-small` | Same | Same |
-| Store | In-memory + saved to disk | Same | Same |
-| Survives restart? | ✅ Yes — loaded from disk | ✅ Yes | ✅ Yes |
-
-> ⚠️ **Scanned PDFs** (photos saved as PDF) contain no selectable text — Tika cannot extract from them. Only digital/text-based PDFs work.
->
-> ⚠️ **JavaScript-rendered pages** (SPAs, paywalled Substack posts) may return limited content — the server fetches raw HTML only, not JS-rendered output.
+| | Vector Store | BM25 Index |
+|---|---|---|
+| **What it stores** | Chunk text + 1536-number vector + metadata | Chunk text + word frequency map |
+| **Used for** | Semantic similarity search | Exact keyword search |
+| **Good at finding** | Meaning and context | Exact words, names, codes, emails |
+| **Persisted to disk?** | ✅ Yes — `data/embedding-store.json` | ❌ No — rebuilt in memory on restart |
+| **Survives restart?** | ✅ Yes | ❌ No — re-ingestion needed after restart |
 
 ---
 
