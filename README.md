@@ -404,7 +404,7 @@ After every ingest — regardless of source — each chunk is written to both st
 
 ```mermaid
 flowchart LR
-    CHUNK([/"🧩 One chunk of text\ne.g. 'To reset your password go to login...'"\])
+    CHUNK["?? One chunk of text � e.g. To reset your password go to login..."]
 
     subgraph VECTOR["💾  Vector Store — semantic search"]
         V1["text-embedding-3-small\nconverts chunk text to numbers"]
